@@ -1,0 +1,8 @@
+/target/
+/build-*/
+/dist/
+/arc-overlay.ini
+/third_party/PresentMon/PresentMon-2.6.1-x64.exe
+/third_party/PawnIO/PawnIO.Modules-source/
+*.pdb
+*.log
