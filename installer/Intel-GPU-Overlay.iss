@@ -13,7 +13,8 @@ AppPublisher={#AppPublisher}
 AppPublisherURL=https://github.com/Rnrezanur/Intel-Arc-GPU-Overlay
 AppSupportURL=https://github.com/Rnrezanur/Intel-Arc-GPU-Overlay/issues
 AppUpdatesURL=https://github.com/Rnrezanur/Intel-Arc-GPU-Overlay/releases
-DefaultDirName={localappdata}\Programs\Intel GPU Overlay
+DefaultDirName={autopf}\Intel GPU Overlay
+UsePreviousAppDir=no
 DefaultGroupName=Intel GPU Overlay
 DisableProgramGroupPage=yes
 LicenseFile={#SourcePath}\..\LICENSE
@@ -22,7 +23,7 @@ OutputBaseFilename=Intel-GPU-Overlay-Setup-v{#AppVersion}-windows-x64
 UninstallDisplayIcon={app}\arc-overlay.exe
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 WizardStyle=modern
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -43,6 +44,7 @@ Source: "{#BuildRoot}\arc-overlay.ini"; DestDir: "{app}"; Flags: onlyifdoesntexi
 Source: "{#BuildRoot}\NOTICE-PawnIO.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildRoot}\NOTICE-PresentMon.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourcePath}\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourcePath}\Register-StartupTask.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Intel GPU Overlay"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
@@ -50,7 +52,34 @@ Name: "{autodesktop}\Intel GPU Overlay"; Filename: "{app}\{#AppExeName}"; Workin
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueType: string; ValueName: "{app}\{#AppExeName}"; ValueData: "~ RUNASADMIN"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Intel GPU Overlay"; ValueData: """{app}\{#AppExeName}"""; Flags: uninsdeletevalue; Tasks: startup
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Intel GPU Overlay"; Flags: deletevalue
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "Launch Intel GPU Overlay"; WorkingDir: "{app}"; Flags: postinstall skipifsilent shellexec
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Register-StartupTask.ps1"""; WorkingDir: "{app}"; StatusMsg: "Configuring automatic startup..."; Flags: runhidden waituntilterminated; Tasks: startup
+Filename: "{app}\{#AppExeName}"; Description: "Launch Intel GPU Overlay"; WorkingDir: "{app}"; Flags: postinstall skipifsilent shellexec runascurrentuser
+
+[UninstallRun]
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""Intel GPU Overlay"" /F"; Flags: runhidden; RunOnceId: "RemoveIntelGpuOverlayStartupTask"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  OldDir, OldIni, NewIni, OldUninstaller: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  OldDir := ExpandConstant('{localappdata}\Programs\Intel GPU Overlay');
+  OldIni := OldDir + '\arc-overlay.ini';
+  NewIni := ExpandConstant('{app}\arc-overlay.ini');
+  if FileExists(OldIni) and not FileExists(NewIni) then begin
+    if not ForceDirectories(ExpandConstant('{app}')) or not CopyFile(OldIni, NewIni, False) then begin
+      Result := 'Could not preserve the existing overlay settings.';
+      exit;
+    end;
+  end;
+  OldUninstaller := OldDir + '\unins000.exe';
+  if FileExists(OldUninstaller) then begin
+    if not Exec(OldUninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+      Result := 'Could not remove the previous per-user installation. Close the overlay and try setup again.';
+  end;
+end;
