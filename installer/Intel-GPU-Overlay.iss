@@ -1,5 +1,5 @@
 #define AppName "Intel GPU Overlay"
-#define AppVersion "0.1.0"
+#define AppVersion "0.2.0"
 #define AppPublisher "Rezanur"
 #define AppExeName "arc-overlay.exe"
 #define BuildRoot AddBackslash(SourcePath) + "..\dist\single-install"
@@ -60,6 +60,9 @@ Filename: "{app}\{#AppExeName}"; Description: "Launch Intel GPU Overlay"; Workin
 
 [UninstallRun]
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""Intel GPU Overlay"" /F"; Flags: runhidden; RunOnceId: "RemoveIntelGpuOverlayStartupTask"
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{localappdata}\Intel GPU Overlay\Fonts"
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;

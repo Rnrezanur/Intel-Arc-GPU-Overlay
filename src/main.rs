@@ -6,8 +6,9 @@ use libloading::Library;
 use std::{cell::RefCell, ffi::c_void, mem::zeroed, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{FILETIME, HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, TextOutW, HDC, PAINTSTRUCT, TRANSPARENT},
+    Graphics::Gdi::{AddFontResourceExW, BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, TextOutW, HDC, LOGFONTW, PAINTSTRUCT, FR_PRIVATE, TRANSPARENT},
     System::{LibraryLoader::GetModuleHandleW, Threading::{GetCurrentProcessId, GetSystemTimes}},
+    UI::Controls::Dialogs::{ChooseFontW, GetOpenFileNameW, CHOOSEFONTW, OPENFILENAMEW, CF_INITTOLOGFONTSTRUCT, CF_NOSIZESEL, CF_NOSTYLESEL, CF_SCREENFONTS, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST},
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW, GetSystemMetrics,
         GetWindowThreadProcessId, IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW,
@@ -31,15 +32,19 @@ const PRESENTMON_MSI_SHA256: &str = "8638d2331265f7e2637ff96e648bed2134cba79f80f
 
 #[derive(Clone, Copy, Default)]
 struct Metrics {
-    fps: Option<f64>, low_fps: Option<f64>, frame_time: Option<f64>, cpu: Option<f64>, cpu_temp: Option<f64>,
+    fps: Option<f64>, low_fps: Option<f64>, frame_time: Option<f64>, cpu: Option<f64>, cpu_temp: Option<f64>, cpu_power: Option<f64>,
     gpu: Option<f64>, temp: Option<f64>, gpu_clock: Option<f64>, gpu_power: Option<f64>,
     fan: Option<f64>, vram_used: Option<f64>, vram_total: Option<f64>, ram: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
-struct OverlayConfig { x: i32, y: i32, opacity: u8, font_size: u8, horizontal: bool, labels: bool, title: bool, status: bool, fps: bool, low_fps: bool, frame_time: bool, cpu: bool, cpu_temp: bool, gpu: bool, temp: bool, clock: bool, power: bool, fan: bool, vram: bool, ram: bool }
+struct OverlayConfig { x: i32, y: i32, opacity: u8, text_opacity: u8, font_size: u8, font_face: [u16; 32], horizontal: bool, labels: bool, title: bool, status: bool, fps: bool, low_fps: bool, frame_time: bool, cpu: bool, cpu_temp: bool, cpu_power: bool, gpu: bool, temp: bool, clock: bool, power: bool, fan: bool, vram: bool, ram: bool }
 impl Default for OverlayConfig {
-    fn default() -> Self { Self { x: -1, y: 34, opacity: 220, font_size: 14, horizontal: true, labels: true, title: false, status: false, fps: true, low_fps: false, frame_time: false, cpu: true, cpu_temp: true, gpu: true, temp: true, clock: false, power: false, fan: false, vram: true, ram: false } }
+    fn default() -> Self {
+        let mut font_face = [0; 32];
+        for (slot, unit) in font_face.iter_mut().zip("Segoe UI".encode_utf16()) { *slot = unit; }
+        Self { x: -1, y: 34, opacity: 220, text_opacity: 255, font_size: 14, font_face, horizontal: true, labels: true, title: false, status: false, fps: true, low_fps: false, frame_time: false, cpu: true, cpu_temp: true, cpu_power: true, gpu: true, temp: true, clock: false, power: false, fan: false, vram: true, ram: false }
+    }
 }
 impl OverlayConfig {
     fn load() -> Self {
@@ -55,7 +60,9 @@ impl OverlayConfig {
                         "x" => if let Ok(v) = value.parse() { config.x = v; },
                         "y" => if let Ok(v) = value.parse() { config.y = v; },
                         "opacity" => if let Ok(v) = value.parse::<u8>() { config.opacity = v; },
+                        "text_opacity" => if let Ok(v) = value.parse::<u8>() { config.text_opacity = v; },
                         "font_size" => if let Ok(v) = value.parse::<u8>() { config.font_size = v.clamp(10, 24); },
+                        "font_face" => config.font_face = face_name_to_wide(value),
                         "layout" => config.horizontal = !value.eq_ignore_ascii_case("vertical"),
                         "labels" => config.labels = value.eq_ignore_ascii_case("true"),
                         "title" => config.title = value.eq_ignore_ascii_case("true"),
@@ -65,6 +72,7 @@ impl OverlayConfig {
                         "frame_time" => config.frame_time = value.eq_ignore_ascii_case("true"),
                         "cpu" => config.cpu = value.eq_ignore_ascii_case("true"),
                         "cpu_temp" => config.cpu_temp = value.eq_ignore_ascii_case("true"),
+                        "cpu_power" => config.cpu_power = value.eq_ignore_ascii_case("true"),
                         "gpu" => config.gpu = value.eq_ignore_ascii_case("true"),
                         "temp" => config.temp = value.eq_ignore_ascii_case("true"),
                         "clock" => config.clock = value.eq_ignore_ascii_case("true"),
@@ -83,11 +91,22 @@ impl OverlayConfig {
     fn save(self) {
         let path = std::env::current_exe().ok().map(|p| p.with_file_name("arc-overlay.ini"))
             .unwrap_or_else(|| std::path::PathBuf::from("arc-overlay.ini"));
-        let contents = format!("x={}\ny={}\nopacity={}\nfont_size={}\nlayout={}\nlabels={}\ntitle={}\nstatus={}\nfps={}\nlow_fps={}\nframe_time={}\ncpu={}\ncpu_temp={}\ngpu={}\ntemp={}\nclock={}\npower={}\nfan={}\nvram={}\nram={}\n",
-            self.x, self.y, self.opacity, self.font_size, if self.horizontal { "horizontal" } else { "vertical" }, self.labels, self.title, self.status,
-            self.fps, self.low_fps, self.frame_time, self.cpu, self.cpu_temp, self.gpu, self.temp, self.clock, self.power, self.fan, self.vram, self.ram);
+        let contents = format!("x={}\ny={}\nopacity={}\ntext_opacity={}\nfont_size={}\nfont_face={}\nlayout={}\nlabels={}\ntitle={}\nstatus={}\nfps={}\nlow_fps={}\nframe_time={}\ncpu={}\ncpu_temp={}\ncpu_power={}\ngpu={}\ntemp={}\nclock={}\npower={}\nfan={}\nvram={}\nram={}\n",
+            self.x, self.y, self.opacity, self.text_opacity, self.font_size, face_wide_to_string(&self.font_face), if self.horizontal { "horizontal" } else { "vertical" }, self.labels, self.title, self.status,
+            self.fps, self.low_fps, self.frame_time, self.cpu, self.cpu_temp, self.cpu_power, self.gpu, self.temp, self.clock, self.power, self.fan, self.vram, self.ram);
         let _ = std::fs::write(path, contents);
     }
+}
+
+fn face_name_to_wide(name: &str) -> [u16; 32] {
+    let mut face = [0; 32];
+    for (slot, unit) in face.iter_mut().take(31).zip(name.encode_utf16()) { *slot = unit; }
+    face
+}
+
+fn face_wide_to_string(face: &[u16; 32]) -> String {
+    let len = face.iter().position(|unit| *unit == 0).unwrap_or(face.len());
+    String::from_utf16_lossy(&face[..len])
 }
 
 type Session = *mut c_void;
@@ -102,7 +121,7 @@ type Query = *mut c_void;
 }
 
 #[derive(Clone, Copy)]
-enum MetricKind { Fps, LowFps, FrameTime, Gpu, GpuTemp, GpuClock, GpuPower, Fan, VramUsed, VramTotal, CpuTemp }
+enum MetricKind { Fps, LowFps, FrameTime, Gpu, GpuTemp, GpuClock, GpuPower, Fan, VramUsed, VramTotal, CpuTemp, CpuPower }
 const METRIC_DISPLAYED_FPS: i32 = 11;
 const METRIC_GPU_POWER: i32 = 27;
 const METRIC_GPU_FREQUENCY: i32 = 29;
@@ -112,6 +131,7 @@ const METRIC_GPU_UTILIZATION: i32 = 32;
 const METRIC_GPU_MEM_SIZE: i32 = 45;
 const METRIC_GPU_MEM_USED: i32 = 46;
 const METRIC_CPU_TEMPERATURE: i32 = 59;
+const METRIC_CPU_POWER: i32 = 58;
 const METRIC_DISPLAYED_FRAME_TIME: i32 = 85;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -254,6 +274,7 @@ impl PresentMon {
         }
         if let Some(id) = self.system_device_id {
             if self.system_supported.contains(&METRIC_CPU_TEMPERATURE) { add(MetricKind::CpuTemp, METRIC_CPU_TEMPERATURE, id); }
+            if self.system_supported.contains(&METRIC_CPU_POWER) { add(MetricKind::CpuPower, METRIC_CPU_POWER, id); }
         }
         if (self.register)(self.session, &mut self.query, self.elements.as_mut_ptr(), self.elements.len() as u64, 1000.0, 1064.0) != 0 {
             self.query = null_mut(); (self.stop)(self.session, pid); self.pid = 0;
@@ -284,7 +305,7 @@ impl PresentMon {
                 MetricKind::Gpu => out.gpu=v, MetricKind::GpuTemp => out.temp=v,
                 MetricKind::GpuClock => out.gpu_clock=v, MetricKind::GpuPower => out.gpu_power=v,
                 MetricKind::Fan => out.fan=v, MetricKind::VramUsed => out.vram_used=v,
-                MetricKind::VramTotal => out.vram_total=v, MetricKind::CpuTemp => out.cpu_temp=v }
+                MetricKind::VramTotal => out.vram_total=v, MetricKind::CpuTemp => out.cpu_temp=v, MetricKind::CpuPower => out.cpu_power=v }
         }
         (out, if out.fps.is_some() { "Tracking focused game".into() } else { "Waiting for game frames…".into() })
     }
@@ -294,9 +315,9 @@ impl Drop for PresentMon {
     fn drop(&mut self) { unsafe { self.clear_query(); if self.pid != 0 { (self.stop)(self.session, self.pid); } (self.close)(self.session); } }
 }
 
-struct AppState { metrics: Metrics, status: String, presentmon: Option<PresentMon>, presentmon_retry_ticks: u8, cpu_last: Option<(u64, u64)>, config: OverlayConfig, cpu_temp_supported: bool, cpu_sensor: Option<cpu_temp::CpuTemp>, cpu_sensor_retry_ticks: u8, cpu_sensor_message: String, overlay_hwnd: HWND, background_hwnd: HWND, settings_hwnd: HWND, opacity_dragging: bool, font_dragging: bool, position_drag_axis: u8 }
+struct AppState { metrics: Metrics, status: String, presentmon: Option<PresentMon>, presentmon_retry_ticks: u8, cpu_last: Option<(u64, u64)>, config: OverlayConfig, cpu_temp_supported: bool, cpu_sensor: Option<cpu_temp::CpuTemp>, cpu_sensor_retry_ticks: u8, cpu_sensor_message: String, overlay_hwnd: HWND, background_hwnd: HWND, settings_hwnd: HWND, opacity_dragging: bool, text_opacity_dragging: bool, font_dragging: bool, position_drag_axis: u8 }
 impl Default for AppState {
-    fn default() -> Self { Self { metrics: Metrics::default(), status: "Connecting to Intel telemetry…".into(), presentmon: None, presentmon_retry_ticks: 0, cpu_last: None, config: OverlayConfig::load(), cpu_temp_supported: false, cpu_sensor: None, cpu_sensor_retry_ticks: 0, cpu_sensor_message: "CPU driver needed".into(), overlay_hwnd: null_mut(), background_hwnd: null_mut(), settings_hwnd: null_mut(), opacity_dragging: false, font_dragging: false, position_drag_axis: 0 } }
+    fn default() -> Self { Self { metrics: Metrics::default(), status: "Connecting to Intel telemetry…".into(), presentmon: None, presentmon_retry_ticks: 0, cpu_last: None, config: OverlayConfig::load(), cpu_temp_supported: false, cpu_sensor: None, cpu_sensor_retry_ticks: 0, cpu_sensor_message: "CPU driver needed".into(), overlay_hwnd: null_mut(), background_hwnd: null_mut(), settings_hwnd: null_mut(), opacity_dragging: false, text_opacity_dragging: false, font_dragging: false, position_drag_axis: 0 } }
 }
 thread_local! { static STATE: RefCell<AppState> = RefCell::new(AppState::default()); }
 
@@ -311,14 +332,15 @@ fn main() {
                         pm.gpu_supported.contains(&METRIC_GPU_UTILIZATION), pm.gpu_supported.contains(&METRIC_GPU_TEMPERATURE),
                         pm.gpu_supported.contains(&METRIC_GPU_FREQUENCY), pm.gpu_supported.contains(&METRIC_GPU_POWER),
                         pm.gpu_supported.contains(&METRIC_GPU_FAN), pm.gpu_supported.contains(&METRIC_GPU_MEM_USED));
-                    println!("System device: {:?}; CPU temperature available: {}", pm.system_device_id,
-                        pm.system_supported.contains(&METRIC_CPU_TEMPERATURE));
+                    println!("System device: {:?}; CPU power available: {}; CPU temperature available: {}", pm.system_device_id,
+                        pm.system_supported.contains(&METRIC_CPU_POWER), pm.system_supported.contains(&METRIC_CPU_TEMPERATURE));
                 }
                 None => println!("PresentMon API could not be loaded or opened."),
             }
         }
         return;
     }
+    load_private_fonts();
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name: Vec<u16> = "ArcOverlayWindow\0".encode_utf16().collect();
@@ -338,7 +360,7 @@ fn main() {
         let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name.as_ptr(), class_name.as_ptr(), WS_POPUP, x, config.y, width, height, null_mut(), null_mut(), instance, null_mut());
         if hwnd.is_null() { DestroyWindow(background_hwnd); return; }
         SetLayeredWindowAttributes(background_hwnd, 0, config.opacity, LWA_ALPHA);
-        SetLayeredWindowAttributes(hwnd, 0x000000, 255, LWA_COLORKEY);
+        SetLayeredWindowAttributes(hwnd, 0x000000, config.text_opacity, LWA_COLORKEY | LWA_ALPHA);
         let settings_x = (GetSystemMetrics(SM_CXSCREEN) - SETTINGS_WIDTH) / 2;
         let settings_y = (GetSystemMetrics(SM_CYSCREEN) - SETTINGS_HEIGHT) / 2;
         let settings_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW, settings_class.as_ptr(), settings_class.as_ptr(), WS_POPUP, settings_x, settings_y, SETTINGS_WIDTH, SETTINGS_HEIGHT, hwnd, null_mut(), instance, null_mut());
@@ -467,6 +489,7 @@ fn visible_metrics(config: OverlayConfig) -> Vec<(&'static str, Option<String>)>
         (config.frame_time, "FRAME TIME", state.frame_time.map(|v| format!("{v:.1} ms"))),
         (config.cpu, "CPU", state.cpu.map(|v| format!("{v:.0}%"))),
         (config.cpu_temp, "CPU TEMP", state.cpu_temp.map(|v| format!("{v:.0}°C")).or(Some(temp_msg))),
+        (config.cpu_power, "CPU POWER", state.cpu_power.map(|v| format!("{v:.0} W"))),
         (config.gpu, "GPU", state.gpu.map(|v| format!("{v:.0}%"))),
         (config.temp, "GPU TEMP", state.temp.map(|v| format!("{v:.0}°C"))),
         (config.clock, "GPU CLOCK", state.gpu_clock.map(|v| format!("{v:.0} MHz"))),
@@ -510,7 +533,7 @@ fn apply_overlay_config(save: bool) {
     let x = if config.x < 0 { unsafe { GetSystemMetrics(SM_CXSCREEN) - width - 24 } } else { config.x };
     unsafe {
         SetLayeredWindowAttributes(background, 0, config.opacity, LWA_ALPHA);
-        SetLayeredWindowAttributes(hwnd, 0x000000, 255, LWA_COLORKEY);
+        SetLayeredWindowAttributes(hwnd, 0x000000, config.text_opacity, LWA_COLORKEY | LWA_ALPHA);
         SetWindowPos(background, null_mut(), x, config.y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
         SetWindowPos(hwnd, null_mut(), x, config.y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
         InvalidateRect(hwnd, null_mut(), 1);
@@ -525,8 +548,8 @@ fn update_config(change: impl FnOnce(&mut OverlayConfig)) {
 
 fn toggle_metric(config: &mut OverlayConfig, index: usize) {
     let field = match index { 0 => &mut config.fps, 1 => &mut config.low_fps, 2 => &mut config.frame_time, 3 => &mut config.cpu,
-        4 => &mut config.cpu_temp, 5 => &mut config.gpu, 6 => &mut config.temp, 7 => &mut config.clock, 8 => &mut config.power,
-        9 => &mut config.fan, 10 => &mut config.vram, _ => &mut config.ram };
+        4 => &mut config.cpu_temp, 5 => &mut config.cpu_power, 6 => &mut config.gpu, 7 => &mut config.temp,
+        8 => &mut config.clock, 9 => &mut config.power, 10 => &mut config.fan, 11 => &mut config.vram, _ => &mut config.ram };
     *field = !*field;
 }
 
@@ -565,16 +588,21 @@ unsafe extern "system" fn settings_window_proc(hwnd: HWND, msg: u32, _wparam: WP
                 SetCapture(hwnd);
                 STATE.with(|s| s.borrow_mut().config.opacity = opacity_at(x));
                 apply_overlay_config(false);
-            } else if (214..=234).contains(&y) {
+            } else if (204..=224).contains(&y) {
                 STATE.with(|s| s.borrow_mut().font_dragging = true);
                 SetCapture(hwnd);
                 STATE.with(|s| s.borrow_mut().config.font_size = font_size_at(x));
                 apply_overlay_config(false);
-            } else if (396..=418).contains(&y) {
+            } else if (246..=268).contains(&y) {
+                STATE.with(|s| s.borrow_mut().text_opacity_dragging = true);
+                SetCapture(hwnd);
+                STATE.with(|s| s.borrow_mut().config.text_opacity = opacity_at(x));
+                apply_overlay_config(false);
+            } else if (448..=468).contains(&y) {
                 STATE.with(|s| s.borrow_mut().position_drag_axis = 1);
                 SetCapture(hwnd);
                 set_position_from_slider(1, x);
-            } else if (444..=466).contains(&y) {
+            } else if (496..=516).contains(&y) {
                 STATE.with(|s| s.borrow_mut().position_drag_axis = 2);
                 SetCapture(hwnd);
                 set_position_from_slider(2, x);
@@ -582,18 +610,22 @@ unsafe extern "system" fn settings_window_proc(hwnd: HWND, msg: u32, _wparam: WP
                 update_config(|c| c.horizontal = true);
             } else if (100..=136).contains(&y) && x >= 280 {
                 update_config(|c| c.horizontal = false);
-            } else if (244..=272).contains(&y) {
+            } else if (280..=306).contains(&y) && x < 280 {
+                choose_font(hwnd);
+            } else if (280..=306).contains(&y) && x >= 280 {
+                import_font(hwnd);
+            } else if (310..=336).contains(&y) {
                 update_config(|c| c.labels = !c.labels);
-            } else if (282..=310).contains(&y) {
+            } else if (340..=366).contains(&y) {
                 update_config(|c| c.title = !c.title);
-            } else if (320..=348).contains(&y) {
+            } else if (370..=396).contains(&y) {
                 update_config(|c| c.status = !c.status);
-            } else if (500..=674).contains(&y) && x < 540 {
-                let row = (y - 500) / 29;
+            } else if (542..=689).contains(&y) && x < 540 {
+                let row = (y - 542) / 21;
                 let col = usize::from(x >= 280);
                 let index = (row as usize) * 2 + col;
-                if index < 12 { update_config(|c| toggle_metric(c, index)); }
-            } else if (700..=740).contains(&y) {
+                if index < 13 { update_config(|c| toggle_metric(c, index)); }
+            } else if (704..=744).contains(&y) {
                 ShowWindow(hwnd, SW_HIDE);
             }
             InvalidateRect(hwnd, null_mut(), 1);
@@ -606,6 +638,9 @@ unsafe extern "system" fn settings_window_proc(hwnd: HWND, msg: u32, _wparam: WP
             } else if STATE.with(|s| s.borrow().font_dragging) {
                 STATE.with(|s| s.borrow_mut().config.font_size = font_size_at(x));
                 apply_overlay_config(false);
+            } else if STATE.with(|s| s.borrow().text_opacity_dragging) {
+                STATE.with(|s| s.borrow_mut().config.text_opacity = opacity_at(x));
+                apply_overlay_config(false);
             } else {
                 let axis = STATE.with(|s| s.borrow().position_drag_axis);
                 if axis != 0 { set_position_from_slider(axis, x); }
@@ -613,8 +648,8 @@ unsafe extern "system" fn settings_window_proc(hwnd: HWND, msg: u32, _wparam: WP
             0
         }
         WM_LBUTTONUP => {
-            if STATE.with(|s| s.borrow().opacity_dragging || s.borrow().font_dragging || s.borrow().position_drag_axis != 0) {
-                STATE.with(|s| { let mut s = s.borrow_mut(); s.opacity_dragging = false; s.font_dragging = false; s.position_drag_axis = 0; });
+            if STATE.with(|s| s.borrow().opacity_dragging || s.borrow().text_opacity_dragging || s.borrow().font_dragging || s.borrow().position_drag_axis != 0) {
+                STATE.with(|s| { let mut s = s.borrow_mut(); s.opacity_dragging = false; s.text_opacity_dragging = false; s.font_dragging = false; s.position_drag_axis = 0; });
                 ReleaseCapture();
                 apply_overlay_config(true);
             }
@@ -651,20 +686,33 @@ unsafe fn paint_settings(hwnd: HWND) {
     fill_box(hdc, 36, 174, knob_x.clamp(36, 524), 180, INTEL_BLUE);
     fill_box(hdc, knob_x - 6, 168, knob_x + 6, 186, INTEL_BLUE);
     SelectObject(hdc, body_font as _);
-    draw(hdc, 28, 194, "FONT SIZE");
+    draw(hdc, 28, 188, "FONT SIZE");
     SelectObject(hdc, small_font as _);
-    draw(hdc, 494, 194, &format!("{} px", config.font_size));
-    fill_box(hdc, 36, 220, 524, 226, 0x00383838);
+    draw(hdc, 494, 188, &format!("{} px", config.font_size));
+    fill_box(hdc, 36, 210, 524, 216, 0x00383838);
     let font_knob_x = 36 + ((config.font_size.clamp(10, 24) as i32 - 10) * 488 / 14);
-    fill_box(hdc, 36, 220, font_knob_x, 226, INTEL_BLUE);
-    fill_box(hdc, font_knob_x - 6, 215, font_knob_x + 6, 231, INTEL_BLUE);
+    fill_box(hdc, 36, 210, font_knob_x, 216, INTEL_BLUE);
+    fill_box(hdc, font_knob_x - 6, 205, font_knob_x + 6, 221, INTEL_BLUE);
+    SelectObject(hdc, body_font as _);
+    draw(hdc, 28, 230, "TEXT OPACITY");
+    SelectObject(hdc, small_font as _);
+    draw(hdc, 494, 230, &format!("{}%", config.text_opacity as u32 * 100 / 255));
+    fill_box(hdc, 36, 254, 524, 260, 0x00383838);
+    let text_opacity_knob = 36 + (config.text_opacity as i32 * 488 / 255);
+    fill_box(hdc, 36, 254, text_opacity_knob.clamp(36, 524), 260, INTEL_BLUE);
+    fill_box(hdc, text_opacity_knob - 6, 248, text_opacity_knob + 6, 266, INTEL_BLUE);
     SelectObject(hdc, body_font as _);
     draw(hdc, 28, 78, "HUD STYLE");
     draw_option(hdc, 28, 99, 252, 135, "HORIZONTAL", config.horizontal);
     draw_option(hdc, 288, 99, 532, 135, "VERTICAL", !config.horizontal);
-    draw_option(hdc, 28, 244, 532, 272, "Show metric labels", config.labels);
-    draw_option(hdc, 28, 282, 532, 310, "Show title", config.title);
-    draw_option(hdc, 28, 320, 532, 348, "Show status text", config.status);
+    draw(hdc, 28, 272, "FONT FACE");
+    let face_name = face_wide_to_string(&config.font_face);
+    let face_label = if face_name.chars().count() > 20 { format!("Font: {}…", face_name.chars().take(19).collect::<String>()) } else { format!("Font: {face_name}") };
+    draw_option(hdc, 28, 280, 280, 306, &face_label, true);
+    draw_option(hdc, 288, 280, 532, 306, "Install font file", true);
+    draw_option(hdc, 28, 310, 532, 336, "Show metric labels", config.labels);
+    draw_option(hdc, 28, 340, 532, 366, "Show title", config.title);
+    draw_option(hdc, 28, 370, 532, 396, "Show status text", config.status);
     let (overlay_width, overlay_height) = overlay_size(config);
     let max_x = (GetSystemMetrics(SM_CXSCREEN) - overlay_width).max(0);
     let max_y = (GetSystemMetrics(SM_CYSCREEN) - overlay_height).max(-2);
@@ -672,32 +720,32 @@ unsafe fn paint_settings(hwnd: HWND) {
     let current_y = config.y.clamp(-2, max_y);
     SelectObject(hdc, body_font as _);
     SetTextColor(hdc, 0x00F2F2F2);
-    draw(hdc, 28, 356, "HUD POSITION");
+    draw(hdc, 28, 404, "HUD POSITION");
     SelectObject(hdc, small_font as _);
-    draw(hdc, 28, 379, "X");
-    draw(hdc, 28, 427, "Y");
+    draw(hdc, 28, 427, "X");
+    draw(hdc, 28, 475, "Y");
     SetTextColor(hdc, INTEL_BLUE);
-    draw(hdc, 470, 379, &format!("{current_x}px"));
-    draw(hdc, 470, 427, &format!("{current_y}px"));
-    fill_box(hdc, 100, 406, 500, 412, 0x00383838);
-    fill_box(hdc, 100, 406, position_slider_x(current_x, max_x), 412, INTEL_BLUE);
-    let x_knob = position_slider_x(current_x, max_x);
-    fill_box(hdc, x_knob - 6, 401, x_knob + 6, 417, INTEL_BLUE);
+    draw(hdc, 470, 427, &format!("{current_x}px"));
+    draw(hdc, 470, 475, &format!("{current_y}px"));
     fill_box(hdc, 100, 454, 500, 460, 0x00383838);
-    fill_box(hdc, 100, 454, position_slider_x(current_y + 2, max_y + 2), 460, INTEL_BLUE);
+    fill_box(hdc, 100, 454, position_slider_x(current_x, max_x), 460, INTEL_BLUE);
+    let x_knob = position_slider_x(current_x, max_x);
+    fill_box(hdc, x_knob - 6, 449, x_knob + 6, 465, INTEL_BLUE);
+    fill_box(hdc, 100, 502, 500, 508, 0x00383838);
+    fill_box(hdc, 100, 502, position_slider_x(current_y + 2, max_y + 2), 508, INTEL_BLUE);
     let y_knob = position_slider_x(current_y + 2, max_y + 2);
-    fill_box(hdc, y_knob - 6, 449, y_knob + 6, 465, INTEL_BLUE);
+    fill_box(hdc, y_knob - 6, 497, y_knob + 6, 513, INTEL_BLUE);
     SelectObject(hdc, body_font as _);
     SetTextColor(hdc, 0x00F2F2F2);
-    draw(hdc, 28, 474, "METRICS");
-    let names = ["FPS", "1% low", "Frame time", "CPU usage", "CPU temperature", "GPU usage", "GPU temperature", "GPU clock", "GPU power", "GPU fan", "VRAM", "System RAM"];
-    let enabled = [config.fps, config.low_fps, config.frame_time, config.cpu, config.cpu_temp, config.gpu, config.temp, config.clock, config.power, config.fan, config.vram, config.ram];
-    for i in 0..12 {
+    draw(hdc, 28, 524, "METRICS");
+    let names = ["FPS", "1% low", "Frame time", "CPU usage", "CPU temperature", "CPU power", "GPU usage", "GPU temperature", "GPU clock", "GPU power", "GPU fan", "VRAM", "System RAM"];
+    let enabled = [config.fps, config.low_fps, config.frame_time, config.cpu, config.cpu_temp, config.cpu_power, config.gpu, config.temp, config.clock, config.power, config.fan, config.vram, config.ram];
+    for i in 0..13 {
         let col = (i % 2) as i32;
         let row = (i / 2) as i32;
-        draw_option(hdc, 28 + col * 260, 500 + row * 29, 252 + col * 260, 526 + row * 29, names[i], enabled[i]);
+        draw_option(hdc, 28 + col * 260, 542 + row * 21, 252 + col * 260, 562 + row * 21, names[i], enabled[i]);
     }
-    draw_option(hdc, 28, 700, 532, 740, "DONE", true);
+    draw_option(hdc, 28, 704, 532, 744, "DONE", true);
     SelectObject(hdc, old);
     DeleteObject(title_font as _); DeleteObject(body_font as _); DeleteObject(small_font as _);
     EndPaint(hwnd, &ps);
@@ -733,10 +781,10 @@ unsafe fn paint(hwnd: HWND) {
     let items = visible_metrics(config);
     let (width, _) = overlay_size(config);
     let base_size = config.font_size.clamp(10, 24) as i32;
-    let title_font = CreateFontW(base_size + 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI\0".encode_utf16().collect::<Vec<_>>().as_ptr());
-    let value_font = CreateFontW(base_size + 3, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI\0".encode_utf16().collect::<Vec<_>>().as_ptr());
-    let horizontal_font = CreateFontW(base_size, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI\0".encode_utf16().collect::<Vec<_>>().as_ptr());
-    let label_font = CreateFontW((base_size - 2).max(8), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI\0".encode_utf16().collect::<Vec<_>>().as_ptr());
+    let title_font = CreateFontW(base_size + 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, config.font_face.as_ptr());
+    let value_font = CreateFontW(base_size + 3, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, config.font_face.as_ptr());
+    let horizontal_font = CreateFontW(base_size, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, config.font_face.as_ptr());
+    let label_font = CreateFontW((base_size - 2).max(8), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, config.font_face.as_ptr());
     let old = SelectObject(hdc, title_font as _);
     if config.horizontal {
         let mut x = 10;
@@ -837,6 +885,85 @@ fn prompt_and_install_cpu_sensor() {
 }
 
 fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() }
+
+fn user_font_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).map(|p| p.join("Intel GPU Overlay").join("Fonts"))
+}
+
+fn is_font_file(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
+}
+
+fn load_private_fonts() {
+    let Some(dir) = user_font_dir() else { return; };
+    let Ok(entries) = std::fs::read_dir(dir) else { return; };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_font_file(&path) { continue; }
+        use std::os::windows::ffi::OsStrExt;
+        let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe { AddFontResourceExW(path_wide.as_ptr(), FR_PRIVATE, null_mut()); }
+    }
+}
+
+fn choose_font(owner: HWND) {
+    let mut logfont: LOGFONTW = unsafe { zeroed() };
+    STATE.with(|s| logfont.lfFaceName = s.borrow().config.font_face);
+    logfont.lfHeight = -16;
+    logfont.lfWeight = 700;
+    let mut dialog: CHOOSEFONTW = unsafe { zeroed() };
+    dialog.lStructSize = std::mem::size_of::<CHOOSEFONTW>() as u32;
+    dialog.hwndOwner = owner;
+    dialog.lpLogFont = &mut logfont;
+    dialog.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOSIZESEL | CF_NOSTYLESEL;
+    if unsafe { ChooseFontW(&mut dialog) } != 0 {
+        STATE.with(|s| s.borrow_mut().config.font_face = logfont.lfFaceName);
+        apply_overlay_config(true);
+    }
+}
+
+fn import_font(owner: HWND) {
+    let filter = wide("Font files (*.ttf;*.otf;*.ttc)\0*.ttf;*.otf;*.ttc\0All files\0*.*\0");
+    let title = wide("Install a font for Intel GPU Overlay");
+    let mut selected = vec![0u16; 32_768];
+    let mut dialog: OPENFILENAMEW = unsafe { zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = selected.as_mut_ptr();
+    dialog.nMaxFile = selected.len() as u32;
+    dialog.lpstrTitle = title.as_ptr();
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 { return; }
+
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let end = selected.iter().position(|u| *u == 0).unwrap_or(selected.len());
+    let source = std::path::PathBuf::from(std::ffi::OsString::from_wide(&selected[..end]));
+    if !is_font_file(&source) {
+        unsafe { MessageBoxW(owner, wide("Choose a .ttf, .otf, or .ttc font file.").as_ptr(), wide("Unsupported font file").as_ptr(), 0x00000030); }
+        return;
+    }
+    let Some(dir) = user_font_dir() else { return; };
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        unsafe { MessageBoxW(owner, wide(&format!("Could not create the overlay font folder: {error}")).as_ptr(), wide("Font install failed").as_ptr(), 0x00000010); }
+        return;
+    }
+    let Some(file_name) = source.file_name() else { return; };
+    let target = dir.join(file_name);
+    if source != target {
+        if let Err(error) = std::fs::copy(&source, &target) {
+            unsafe { MessageBoxW(owner, wide(&format!("Could not copy the font: {error}")).as_ptr(), wide("Font install failed").as_ptr(), 0x00000010); }
+            return;
+        }
+    }
+    let target_wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { AddFontResourceExW(target_wide.as_ptr(), FR_PRIVATE, null_mut()) } == 0 {
+        let _ = std::fs::remove_file(&target);
+        unsafe { MessageBoxW(owner, wide("Windows could not load this font file.").as_ptr(), wide("Font install failed").as_ptr(), 0x00000010); }
+        return;
+    }
+    choose_font(owner);
+}
 
 fn prompt_and_install_presentmon() {
     const MB_YESNO: u32 = 0x0004;

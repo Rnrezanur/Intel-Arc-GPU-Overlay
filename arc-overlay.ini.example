@@ -1,7 +1,9 @@
 x=-1
 y=34
 opacity=220
+text_opacity=255
 font_size=14
+font_face=Segoe UI
 layout=horizontal
 labels=true
 title=false
@@ -11,6 +13,7 @@ low_fps=false
 frame_time=false
 cpu=true
 cpu_temp=true
+cpu_power=true
 gpu=true
 temp=true
 clock=false
