@@ -33,7 +33,7 @@ CPU temperature uses the included PawnIO installer and sensor modules. Windows a
 
 ## Install and run
 
-Download and run **Intel-GPU-Overlay-Setup** from [Releases](https://github.com/Rnrezanur/Intel-Arc-GPU-Overlay/releases). It installs the app for your Windows account, launches it when setup finishes, and by default starts it automatically when you sign in to Windows. You can turn off automatic startup in the setup options. It adds a Start Menu shortcut and can optionally create a desktop shortcut. Uninstalling removes the startup entry. The portable ZIP is also available on the Releases page.
+Download and run **Intel-GPU-Overlay-Setup** from [Releases](https://github.com/Rnrezanur/Intel-Arc-GPU-Overlay/releases). It installs the app for your Windows account, launches it when setup finishes, and by default starts it automatically when you sign in to Windows. The app requests administrator access because PawnIO needs it for CPU temperature; Windows shows a UAC approval prompt when it starts. You can turn off automatic startup in the setup options. It adds a Start Menu shortcut and can optionally create a desktop shortcut. Uninstalling removes the startup entry and elevation setting. The portable ZIP is also available on the Releases page.
 
 On first launch, the overlay may ask to install Intel PresentMon for FPS and GPU readings or PawnIO for CPU temperature. These are official/signed components, and Windows asks before installing the required drivers. See the notices installed alongside the app.
 
