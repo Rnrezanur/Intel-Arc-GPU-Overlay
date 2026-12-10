@@ -47,5 +47,8 @@ Source: "{#SourcePath}\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\Intel GPU Overlay"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
 Name: "{autodesktop}\Intel GPU Overlay"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueType: string; ValueName: "{app}\{#AppExeName}"; ValueData: "~ RUNASADMIN"; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch Intel GPU Overlay"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
