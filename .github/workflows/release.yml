@@ -65,6 +65,12 @@ jobs:
             $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           }
           & $iscc installer\Intel-GPU-Overlay.iss
+          $tag = "v$env:APP_VERSION"
+          $setupName = "Intel-GPU-Overlay-Setup-$tag-windows-x64.exe"
+          $zipName = "Intel-GPU-Overlay-$tag-windows-x64.zip"
+          $setupHash = (Get-FileHash -Algorithm SHA256 "dist\setup\$setupName").Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 "dist\setup\$zipName").Hash.ToLowerInvariant()
+          @("$setupHash  $setupName", "$zipHash  $zipName") | Set-Content -Path dist\setup\SHA256SUMS.txt -Encoding ASCII
           Get-ChildItem dist\setup
 
       - name: Upload build artifacts
@@ -74,6 +80,7 @@ jobs:
           path: |
             dist/setup/Intel-GPU-Overlay-Setup-v${{ env.APP_VERSION }}-windows-x64.exe
             dist/setup/Intel-GPU-Overlay-v${{ env.APP_VERSION }}-windows-x64.zip
+            dist/setup/SHA256SUMS.txt
             target/release/arc-overlay.exe
 
       - name: Publish GitHub Release
@@ -85,13 +92,14 @@ jobs:
           $tag = "v$env:APP_VERSION"
           $setup = "dist\setup\Intel-GPU-Overlay-Setup-$tag-windows-x64.exe"
           $zip = "dist\setup\Intel-GPU-Overlay-$tag-windows-x64.zip"
+          $sums = "dist\setup\SHA256SUMS.txt"
           $notes = @"
           ## What's new in $tag
 
           - **Refined HUD & Settings Text:** Replaced color-key rendering with 2x supersampled per-pixel alpha (`UpdateLayeredWindow`), exact typography sizing, baseline alignment, subtle drop shadows, rounded corners, and Per-Monitor DPI awareness.
           - **Fixed CPU Power:** Native Windows EMI (`GUID_DEVICE_ENERGY_METER`) support for AMD Ryzen and Intel CPUs (with AMD/Intel RAPL MSR fallback via optional PawnIO).
-          - **Zero Third-Party Software Required:** Replaced Intel PresentMon with native Intel GPU driver telemetry (`ControlLib.dll` IGCL + DXGI/D3DKMT) and native Windows ETW FPS/frame-time capture. Added native Windows ACPI thermal zone support for CPU temperature.
-          - **Auto-Update:** Built-in GitHub Releases update checker with SHA-256 verification and one-click install/restart from `Alt+Z` settings.
+          - **Zero Third-Party Software Required:** Replaced Intel PresentMon with native Intel GPU driver telemetry (`ControlLib.dll` IGCL + DXGI/D3DKMT) and native Windows ETW FPS/frame-time capture. Added native Windows ACPI thermal zone support for CPU temperature and an optional auto-selected PawnIO checkbox in Setup for desktop CPUs.
+          - **Auto-Update:** Built-in rate-limit-free GitHub Releases update checker with `SHA256SUMS.txt` verification and one-click install/restart from `Alt+Z` settings.
           "@
           $exists = $false
           try {
@@ -99,8 +107,8 @@ jobs:
             if ($LASTEXITCODE -eq 0) { $exists = $true }
           } catch {}
           if ($exists) {
-            gh release upload $tag $setup $zip --clobber
+            gh release upload $tag $setup $zip $sums --clobber
             gh release edit $tag --title "Intel GPU Overlay $tag" --notes $notes
           } else {
-            gh release create $tag $setup $zip --title "Intel GPU Overlay $tag" --notes $notes
+            gh release create $tag $setup $zip $sums --title "Intel GPU Overlay $tag" --notes $notes
           }

@@ -134,21 +134,84 @@ fn sanitize_download_url(raw: &str) -> Option<String> {
     url.starts_with(DOWNLOAD_PREFIX).then(|| url.to_string())
 }
 
+fn encode_ps_command(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
 fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
+    // Primary path: resolve https://github.com/{REPO}/releases/latest redirect directly
+    // (avoids api.github.com's 60 req/hr unauthenticated IP rate limit on shared/VPN/WARP IPs).
+    // Best-effort SHA256SUMS.txt lookup provides checksum verification without API calls.
     let script = format!(
         r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072
-$headers = @{{ 'User-Agent' = 'Intel-GPU-Overlay/{CURRENT_VERSION}'; 'Accept' = 'application/vnd.github+json' }}
-$rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/{REPO}/releases/latest' -Headers $headers -TimeoutSec 15
-if (-not $rel.tag_name) {{ exit 1 }}
-$setup = $rel.assets | Where-Object {{ $_.name -like '*Setup*.exe' }} | Select-Object -First 1
-$zip = $rel.assets | Where-Object {{ $_.name -like '*.zip' }} | Select-Object -First 1
-$setupUrl = if ($setup) {{ $setup.browser_download_url }} else {{ '' }}
-$setupDigest = if ($setup -and $setup.digest) {{ $setup.digest }} else {{ '' }}
-$zipUrl = if ($zip) {{ $zip.browser_download_url }} else {{ '' }}
-$zipDigest = if ($zip -and $zip.digest) {{ $zip.digest }} else {{ '' }}
-$htmlUrl = if ($rel.html_url) {{ $rel.html_url }} else {{ '' }}
-Write-Output $rel.tag_name
+$ua = 'Intel-GPU-Overlay/{CURRENT_VERSION}'
+$tag = ''
+$setupUrl = ''
+$setupDigest = ''
+$zipUrl = ''
+$zipDigest = ''
+$htmlUrl = ''
+
+try {{
+    $req = [System.Net.HttpWebRequest]::Create('https://github.com/{REPO}/releases/latest')
+    $req.AllowAutoRedirect = $false
+    $req.UserAgent = $ua
+    $req.Timeout = 15000
+    $resp = $req.GetResponse()
+    $loc = $resp.Headers['Location']
+    $resp.Close()
+    if ($loc -match '/releases/tag/([^/?#]+)') {{
+        $tag = $Matches[1]
+        $htmlUrl = "https://github.com/{REPO}/releases/tag/$tag"
+        $setupName = "Intel-GPU-Overlay-Setup-$tag-windows-x64.exe"
+        $zipName = "Intel-GPU-Overlay-$tag-windows-x64.zip"
+        $setupUrl = "https://github.com/{REPO}/releases/download/$tag/$setupName"
+        $zipUrl = "https://github.com/{REPO}/releases/download/$tag/$zipName"
+        try {{
+            $sums = (Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/{REPO}/releases/download/$tag/SHA256SUMS.txt" -Headers @{{ 'User-Agent' = $ua }} -TimeoutSec 10).Content
+            foreach ($line in ($sums -split "`r?`n")) {{
+                if ($line -match '^\s*([0-9a-fA-F]{{64}})\s+\*?(.+?)\s*$') {{
+                    if ($Matches[2] -eq $setupName) {{ $setupDigest = $Matches[1].ToLowerInvariant() }}
+                    if ($Matches[2] -eq $zipName) {{ $zipDigest = $Matches[1].ToLowerInvariant() }}
+                }}
+            }}
+        }} catch {{}}
+    }}
+}} catch {{}}
+
+if (-not $tag) {{
+    $headers = @{{ 'User-Agent' = $ua; 'Accept' = 'application/vnd.github+json' }}
+    $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/{REPO}/releases/latest' -Headers $headers -TimeoutSec 15
+    if (-not $rel.tag_name) {{ exit 1 }}
+    $tag = $rel.tag_name
+    $setup = $rel.assets | Where-Object {{ $_.name -like '*Setup*.exe' }} | Select-Object -First 1
+    $zip = $rel.assets | Where-Object {{ $_.name -like '*.zip' }} | Select-Object -First 1
+    $setupUrl = if ($setup) {{ $setup.browser_download_url }} else {{ '' }}
+    $setupDigest = if ($setup -and $setup.digest) {{ $setup.digest }} else {{ '' }}
+    $zipUrl = if ($zip) {{ $zip.browser_download_url }} else {{ '' }}
+    $zipDigest = if ($zip -and $zip.digest) {{ $zip.digest }} else {{ '' }}
+    $htmlUrl = if ($rel.html_url) {{ $rel.html_url }} else {{ '' }}
+}}
+
+Write-Output $tag
 Write-Output $setupUrl
 Write-Output $setupDigest
 Write-Output $zipUrl
@@ -156,8 +219,9 @@ Write-Output $zipDigest
 Write-Output $htmlUrl"#
     );
 
+    let encoded = encode_ps_command(&script);
     let output = Command::new(powershell_exe())
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|_| "Could not start update check".to_string())?;
@@ -279,6 +343,7 @@ fn launch_setup_updater(url: &str, sha256: Option<&str>, current_exe: &Path, pid
     let hash_check = hash_check_snippet("$setup", sha256);
     let script = format!(
         r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072
 $setup = Join-Path $env:TEMP 'ArcOverlay-Update-Setup.exe'
 $appExe = '{exe_str}'
@@ -322,6 +387,7 @@ fn launch_portable_updater(url: &str, sha256: Option<&str>, current_exe: &Path, 
     let hash_check = hash_check_snippet("$zip", sha256);
     let script = format!(
         r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072
 $zip = Join-Path $env:TEMP 'ArcOverlay-Update.zip'
 $extract = Join-Path $env:TEMP 'ArcOverlay-Update-Extract'
