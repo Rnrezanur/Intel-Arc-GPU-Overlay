@@ -132,6 +132,7 @@ struct AppState {
     cpu_last: Option<(u64, u64)>,
     config: OverlayConfig,
     cpu_sensor: Option<cpu_temp::CpuTemp>,
+    cpu_sensor_retry_ticks: u8,
     updater: updater::Updater,
     last_update_check: Option<Instant>,
     prompted_update_version: Option<String>,
@@ -156,6 +157,7 @@ impl Default for AppState {
             cpu_last: None,
             config: OverlayConfig::load(),
             cpu_sensor: None,
+            cpu_sensor_retry_ticks: 0,
             updater: updater::Updater::new(),
             last_update_check: None,
             prompted_update_version: None,
@@ -400,6 +402,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 if let Some(ncpu) = s.native_cpu.as_mut() {
                     metrics.cpu_power = ncpu.sample_power();
                     metrics.cpu_temp = ncpu.sample_temp();
+                }
+                if metrics.cpu_temp.is_none() && s.cpu_sensor.is_none() {
+                    s.cpu_sensor_retry_ticks = s.cpu_sensor_retry_ticks.saturating_add(1);
+                    if s.cpu_sensor_retry_ticks >= 5 {
+                        s.cpu_sensor_retry_ticks = 0;
+                        if let Ok(sensor) = cpu_temp::CpuTemp::open() {
+                            s.cpu_sensor = Some(sensor);
+                        }
+                    }
                 }
                 if let Some(sensor) = s.cpu_sensor.as_mut() {
                     if metrics.cpu_temp.is_none() {

@@ -1,5 +1,5 @@
 #define AppName "Intel GPU Overlay"
-#define AppVersion "0.3.0"
+#define AppVersion "0.3.1"
 #define AppPublisher "Rezanur"
 #define AppExeName "arc-overlay.exe"
 #define BuildRoot AddBackslash(SourcePath) + "..\dist\single-install"
@@ -37,6 +37,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 Name: "startup"; Description: "Start Intel GPU Overlay automatically when I sign in to Windows"; GroupDescription: "Startup options:"
+Name: "pawnio"; Description: "Install PawnIO CPU temperature sensor driver (recommended for desktop CPUs)"; GroupDescription: "Optional sensors:"
 
 [Files]
 Source: "{#BuildRoot}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -44,6 +45,7 @@ Source: "{#BuildRoot}\arc-overlay.ini"; DestDir: "{app}"; Flags: onlyifdoesntexi
 Source: "{#BuildRoot}\NOTICE-PawnIO.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourcePath}\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourcePath}\Register-StartupTask.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourcePath}\..\third_party\PawnIO\PawnIO_setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Tasks: pawnio; Check: not PawnIOInstalled
 
 [Icons]
 Name: "{autoprograms}\Intel GPU Overlay"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
@@ -54,8 +56,9 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Intel GPU Overlay"; Flags: deletevalue
 
 [Run]
+Filename: "{tmp}\PawnIO_setup.exe"; Parameters: "-install -silent"; StatusMsg: "Installing PawnIO CPU temperature sensor driver..."; Flags: runhidden waituntilterminated; Tasks: pawnio; Check: not PawnIOInstalled
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Register-StartupTask.ps1"""; WorkingDir: "{app}"; StatusMsg: "Configuring automatic startup..."; Flags: runhidden waituntilterminated; Tasks: startup
-Filename: "{app}\{#AppExeName}"; Description: "Launch Intel GPU Overlay"; WorkingDir: "{app}"; Flags: postinstall skipifsilent shellexec runascurrentuser
+Filename: "{app}\{#AppExeName}"; Description: "Launch Intel GPU Overlay"; WorkingDir: "{app}"; Flags: postinstall skipifsilent shellexec
 
 [UninstallRun]
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""Intel GPU Overlay"" /F"; Flags: runhidden; RunOnceId: "RemoveIntelGpuOverlayStartupTask"
@@ -64,6 +67,12 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""Intel GPU Overlay"" /
 Type: filesandordirs; Name: "{localappdata}\Intel GPU Overlay\Fonts"
 
 [Code]
+function PawnIOInstalled: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{commonpf64}\PawnIO\PawnIOLib.dll'))
+    or FileExists(ExpandConstant('{commonpf32}\PawnIO\PawnIOLib.dll'));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   OldDir, OldIni, NewIni, OldUninstaller: String;
