@@ -1,0 +1,106 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish GitHub Release for current Cargo.toml version"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release
+
+      - name: Stage installer and portable files
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          echo "APP_VERSION=$version" >> $env:GITHUB_ENV
+
+          New-Item -ItemType Directory -Force -Path dist\single-install, dist\setup, "dist\portable-v$version" | Out-Null
+
+          Copy-Item target\release\arc-overlay.exe dist\single-install\arc-overlay.exe -Force
+          Copy-Item arc-overlay.ini.example dist\single-install\arc-overlay.ini -Force
+          Copy-Item third_party\PawnIO\NOTICE.md dist\single-install\NOTICE-PawnIO.md -Force
+
+          Copy-Item target\release\arc-overlay.exe "dist\portable-v$version\arc-overlay.exe" -Force
+          Copy-Item arc-overlay.ini.example "dist\portable-v$version\arc-overlay.ini" -Force
+          Copy-Item README.md "dist\portable-v$version\README.md" -Force
+          Copy-Item LICENSE "dist\portable-v$version\LICENSE" -Force
+          Copy-Item third_party\PawnIO\NOTICE.md "dist\portable-v$version\NOTICE-PawnIO.md" -Force
+
+          Compress-Archive -Path "dist\portable-v$version\*" -DestinationPath "dist\setup\Intel-GPU-Overlay-v$version-windows-x64.zip" -Force
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc installer\Intel-GPU-Overlay.iss
+          Get-ChildItem dist\setup
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Intel-GPU-Overlay-v${{ env.APP_VERSION }}-windows-x64
+          path: |
+            dist/setup/Intel-GPU-Overlay-Setup-v${{ env.APP_VERSION }}-windows-x64.exe
+            dist/setup/Intel-GPU-Overlay-v${{ env.APP_VERSION }}-windows-x64.zip
+            target/release/arc-overlay.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "v$env:APP_VERSION"
+          $setup = "dist\setup\Intel-GPU-Overlay-Setup-$tag-windows-x64.exe"
+          $zip = "dist\setup\Intel-GPU-Overlay-$tag-windows-x64.zip"
+          $notes = @"
+          ## What's new in $tag
+
+          - **Refined HUD & Settings Text:** Replaced color-key rendering with 2x supersampled per-pixel alpha (`UpdateLayeredWindow`), exact typography sizing, baseline alignment, subtle drop shadows, rounded corners, and Per-Monitor DPI awareness.
+          - **Fixed CPU Power:** Native Windows EMI (`GUID_DEVICE_ENERGY_METER`) support for AMD Ryzen and Intel CPUs (with AMD/Intel RAPL MSR fallback via optional PawnIO).
+          - **Zero Third-Party Software Required:** Replaced Intel PresentMon with native Intel GPU driver telemetry (`ControlLib.dll` IGCL + DXGI/D3DKMT) and native Windows ETW FPS/frame-time capture. Added native Windows ACPI thermal zone support for CPU temperature.
+          - **Auto-Update:** Built-in GitHub Releases update checker with SHA-256 verification and one-click install/restart from `Alt+Z` settings.
+          "@
+          $exists = $false
+          try {
+            gh release view $tag | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+          if ($exists) {
+            gh release upload $tag $setup $zip --clobber
+            gh release edit $tag --title "Intel GPU Overlay $tag" --notes $notes
+          } else {
+            gh release create $tag $setup $zip --title "Intel GPU Overlay $tag" --notes $notes
+          }

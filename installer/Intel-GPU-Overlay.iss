@@ -1,5 +1,5 @@
 #define AppName "Intel GPU Overlay"
-#define AppVersion "0.2.0"
+#define AppVersion "0.3.0"
 #define AppPublisher "Rezanur"
 #define AppExeName "arc-overlay.exe"
 #define BuildRoot AddBackslash(SourcePath) + "..\dist\single-install"
@@ -42,7 +42,6 @@ Name: "startup"; Description: "Start Intel GPU Overlay automatically when I sign
 Source: "{#BuildRoot}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildRoot}\arc-overlay.ini"; DestDir: "{app}"; Flags: onlyifdoesntexist
 Source: "{#BuildRoot}\NOTICE-PawnIO.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildRoot}\NOTICE-PresentMon.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourcePath}\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourcePath}\Register-StartupTask.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
