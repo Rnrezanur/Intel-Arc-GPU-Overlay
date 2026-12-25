@@ -8,6 +8,7 @@ layout=horizontal
 labels=true
 title=false
 status=false
+auto_update=true
 fps=true
 low_fps=false
 frame_time=false

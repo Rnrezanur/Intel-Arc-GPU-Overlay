@@ -1,21 +1,33 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cpu_temp;
+mod fps_etw;
+mod intel_gpu;
+mod native_cpu;
+mod updater;
 
 use libloading::Library;
-use std::{cell::RefCell, ffi::c_void, mem::zeroed, ptr::null_mut};
+use std::{cell::RefCell, ffi::c_void, mem::zeroed, ptr::null_mut, time::Instant};
 use windows_sys::Win32::{
-    Foundation::{FILETIME, HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{AddFontResourceExW, BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, TextOutW, HDC, LOGFONTW, PAINTSTRUCT, FR_PRIVATE, TRANSPARENT},
+    Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Graphics::Gdi::{
+        AddFontResourceExW, BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+        CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GdiFlush, GetDC,
+        GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, ReleaseDC, SelectObject,
+        SetBkMode, SetTextColor, TextOutW, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO,
+        BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, FR_PRIVATE, HBITMAP, HDC, HFONT,
+        LOGFONTW, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
+    },
     System::{LibraryLoader::GetModuleHandleW, Threading::{GetCurrentProcessId, GetSystemTimes}},
     UI::Controls::Dialogs::{ChooseFontW, GetOpenFileNameW, CHOOSEFONTW, OPENFILENAMEW, CF_INITTOLOGFONTSTRUCT, CF_NOSIZESEL, CF_NOSTYLESEL, CF_SCREENFONTS, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST},
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW, GetSystemMetrics,
         GetWindowThreadProcessId, IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW,
-        SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-        CS_HREDRAW, CS_VREDRAW, IDC_ARROW, LWA_ALPHA, LWA_COLORKEY, MSG, SM_CXSCREEN, SM_CYSCREEN,
-        SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        SetLayeredWindowAttributes, SetTimer, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+        CS_HREDRAW, CS_VREDRAW, IDC_ARROW, LWA_ALPHA, MSG, SM_CXSCREEN, SM_CYSCREEN,
+        SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     },
     UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL},
 };
@@ -24,11 +36,11 @@ const HOTKEY_ID: i32 = 1;
 const QUIT_HOTKEY_ID: i32 = 2;
 const SETTINGS_HOTKEY_ID: i32 = 3;
 const TIMER_ID: usize = 1;
+const WM_APP_UPDATE_READY: u32 = 0x8001;
+const UPDATE_CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
 const SETTINGS_WIDTH: i32 = 560;
-const SETTINGS_HEIGHT: i32 = 760;
+const SETTINGS_HEIGHT: i32 = 800;
 const INTEL_BLUE: u32 = 0x00C57100; // COLORREF for #0071C5
-const PRESENTMON_MSI_URL: &str = "https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-v2.6.1.msi";
-const PRESENTMON_MSI_SHA256: &str = "8638d2331265f7e2637ff96e648bed2134cba79f80fa85e40d48371584c7ade6";
 
 #[derive(Clone, Copy, Default)]
 struct Metrics {
@@ -38,12 +50,12 @@ struct Metrics {
 }
 
 #[derive(Clone, Copy)]
-struct OverlayConfig { x: i32, y: i32, opacity: u8, text_opacity: u8, font_size: u8, font_face: [u16; 32], horizontal: bool, labels: bool, title: bool, status: bool, fps: bool, low_fps: bool, frame_time: bool, cpu: bool, cpu_temp: bool, cpu_power: bool, gpu: bool, temp: bool, clock: bool, power: bool, fan: bool, vram: bool, ram: bool }
+struct OverlayConfig { x: i32, y: i32, opacity: u8, text_opacity: u8, font_size: u8, font_face: [u16; 32], horizontal: bool, labels: bool, title: bool, status: bool, auto_update: bool, fps: bool, low_fps: bool, frame_time: bool, cpu: bool, cpu_temp: bool, cpu_power: bool, gpu: bool, temp: bool, clock: bool, power: bool, fan: bool, vram: bool, ram: bool }
 impl Default for OverlayConfig {
     fn default() -> Self {
         let mut font_face = [0; 32];
         for (slot, unit) in font_face.iter_mut().zip("Segoe UI".encode_utf16()) { *slot = unit; }
-        Self { x: -1, y: 34, opacity: 220, text_opacity: 255, font_size: 14, font_face, horizontal: true, labels: true, title: false, status: false, fps: true, low_fps: false, frame_time: false, cpu: true, cpu_temp: true, cpu_power: true, gpu: true, temp: true, clock: false, power: false, fan: false, vram: true, ram: false }
+        Self { x: -1, y: 34, opacity: 220, text_opacity: 255, font_size: 14, font_face, horizontal: true, labels: true, title: false, status: false, auto_update: true, fps: true, low_fps: false, frame_time: false, cpu: true, cpu_temp: true, cpu_power: true, gpu: true, temp: true, clock: false, power: false, fan: false, vram: true, ram: false }
     }
 }
 impl OverlayConfig {
@@ -67,6 +79,7 @@ impl OverlayConfig {
                         "labels" => config.labels = value.eq_ignore_ascii_case("true"),
                         "title" => config.title = value.eq_ignore_ascii_case("true"),
                         "status" => config.status = value.eq_ignore_ascii_case("true"),
+                        "auto_update" => config.auto_update = value.eq_ignore_ascii_case("true"),
                         "fps" => config.fps = value.eq_ignore_ascii_case("true"),
                         "low_fps" => config.low_fps = value.eq_ignore_ascii_case("true"),
                         "frame_time" => config.frame_time = value.eq_ignore_ascii_case("true"),
@@ -91,8 +104,8 @@ impl OverlayConfig {
     fn save(self) {
         let path = std::env::current_exe().ok().map(|p| p.with_file_name("arc-overlay.ini"))
             .unwrap_or_else(|| std::path::PathBuf::from("arc-overlay.ini"));
-        let contents = format!("x={}\ny={}\nopacity={}\ntext_opacity={}\nfont_size={}\nfont_face={}\nlayout={}\nlabels={}\ntitle={}\nstatus={}\nfps={}\nlow_fps={}\nframe_time={}\ncpu={}\ncpu_temp={}\ncpu_power={}\ngpu={}\ntemp={}\nclock={}\npower={}\nfan={}\nvram={}\nram={}\n",
-            self.x, self.y, self.opacity, self.text_opacity, self.font_size, face_wide_to_string(&self.font_face), if self.horizontal { "horizontal" } else { "vertical" }, self.labels, self.title, self.status,
+        let contents = format!("x={}\ny={}\nopacity={}\ntext_opacity={}\nfont_size={}\nfont_face={}\nlayout={}\nlabels={}\ntitle={}\nstatus={}\nauto_update={}\nfps={}\nlow_fps={}\nframe_time={}\ncpu={}\ncpu_temp={}\ncpu_power={}\ngpu={}\ntemp={}\nclock={}\npower={}\nfan={}\nvram={}\nram={}\n",
+            self.x, self.y, self.opacity, self.text_opacity, self.font_size, face_wide_to_string(&self.font_face), if self.horizontal { "horizontal" } else { "vertical" }, self.labels, self.title, self.status, self.auto_update,
             self.fps, self.low_fps, self.frame_time, self.cpu, self.cpu_temp, self.cpu_power, self.gpu, self.temp, self.clock, self.power, self.fan, self.vram, self.ram);
         let _ = std::fs::write(path, contents);
     }
@@ -109,260 +122,133 @@ fn face_wide_to_string(face: &[u16; 32]) -> String {
     String::from_utf16_lossy(&face[..len])
 }
 
-type Session = *mut c_void;
-type Query = *mut c_void;
-#[repr(C)] struct ObjectArray { data: *const *const c_void, size: usize }
-#[repr(C)] struct IntrospectionRoot { metrics: *const ObjectArray, enums: *const ObjectArray, devices: *const ObjectArray, units: *const ObjectArray }
-#[repr(C)] struct IntrospectionDevice { id: u32, kind: i32, vendor: i32, name: *const c_void, luid: *const c_void }
-#[repr(C)] struct DeviceMetricInfo { device_id: u32, availability: i32, array_size: u32 }
-#[repr(C)] struct IntrospectionMetric {
-    id: i32, kind: i32, unit: i32, preferred_unit: i32,
-    type_info: *const c_void, stat_info: *const ObjectArray, device_info: *const ObjectArray,
+struct AppState {
+    metrics: Metrics,
+    status: String,
+    fps_tracker: Option<fps_etw::FpsTracker>,
+    fps_error: Option<String>,
+    intel_gpu: Option<intel_gpu::IntelGpu>,
+    native_cpu: Option<native_cpu::NativeCpu>,
+    cpu_last: Option<(u64, u64)>,
+    config: OverlayConfig,
+    cpu_sensor: Option<cpu_temp::CpuTemp>,
+    updater: updater::Updater,
+    last_update_check: Option<Instant>,
+    prompted_update_version: Option<String>,
+    update_prompt_pending: bool,
+    overlay_hwnd: HWND,
+    settings_hwnd: HWND,
+    last_overlay_size: (i32, i32),
+    opacity_dragging: bool,
+    text_opacity_dragging: bool,
+    font_dragging: bool,
+    position_drag_axis: u8,
 }
-
-#[derive(Clone, Copy)]
-enum MetricKind { Fps, LowFps, FrameTime, Gpu, GpuTemp, GpuClock, GpuPower, Fan, VramUsed, VramTotal, CpuTemp, CpuPower }
-const METRIC_DISPLAYED_FPS: i32 = 11;
-const METRIC_GPU_POWER: i32 = 27;
-const METRIC_GPU_FREQUENCY: i32 = 29;
-const METRIC_GPU_TEMPERATURE: i32 = 30;
-const METRIC_GPU_FAN: i32 = 31;
-const METRIC_GPU_UTILIZATION: i32 = 32;
-const METRIC_GPU_MEM_SIZE: i32 = 45;
-const METRIC_GPU_MEM_USED: i32 = 46;
-const METRIC_CPU_TEMPERATURE: i32 = 59;
-const METRIC_CPU_POWER: i32 = 58;
-const METRIC_DISPLAYED_FRAME_TIME: i32 = 85;
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct QueryElement {
-    metric: i32,
-    stat: i32,
-    device_id: u32,
-    array_index: u32,
-    data_offset: u64,
-    data_size: u64,
-}
-
-struct PresentMon {
-    _dll: Library,
-    session: Session,
-    query: Query,
-    pid: u32,
-    elements: Vec<QueryElement>,
-    kinds: Vec<MetricKind>,
-    blob: Vec<u8>,
-    gpu_device_id: Option<u32>,
-    system_device_id: Option<u32>,
-    gpu_supported: Vec<i32>,
-    system_supported: Vec<i32>,
-    close: unsafe extern "C" fn(Session) -> i32,
-    start: unsafe extern "C" fn(Session, u32) -> i32,
-    stop: unsafe extern "C" fn(Session, u32) -> i32,
-    register: unsafe extern "C" fn(Session, *mut Query, *mut QueryElement, u64, f64, f64) -> i32,
-    free: unsafe extern "C" fn(Query) -> i32,
-    poll: unsafe extern "C" fn(Query, u32, *mut u8, *mut u32) -> i32,
-    get_root: unsafe extern "C" fn(Session, *mut *const IntrospectionRoot) -> i32,
-    free_root: unsafe extern "C" fn(*const IntrospectionRoot) -> i32,
-    set_polling: unsafe extern "C" fn(Session, u32, u32) -> i32,
-}
-
-impl PresentMon {
-    unsafe fn load() -> Option<Self> {
-        let mut paths = Vec::new();
-        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
-            paths.push(dir.join("PresentMonAPI2.dll"));
-        }
-        for key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
-            if let Some(root) = std::env::var_os(key) {
-                let intel = std::path::PathBuf::from(root).join("Intel");
-                paths.push(intel.join("PresentMonSharedService").join("PresentMonAPI2.dll"));
-                paths.push(intel.join("Intel Graphics Software").join("PresentMonAPI2.dll"));
-            }
-        }
-        let dll = paths.iter().find_map(|p| Library::new(p).ok())?;
-        macro_rules! sym { ($n:literal, $t:ty) => { *dll.get::<$t>(concat!($n, "\0").as_bytes()).ok()? }; }
-        let open = sym!("pmOpenSession", unsafe extern "C" fn(*mut Session) -> i32);
-        let close = sym!("pmCloseSession", unsafe extern "C" fn(Session) -> i32);
-        let start = sym!("pmStartTrackingProcess", unsafe extern "C" fn(Session, u32) -> i32);
-        let stop = sym!("pmStopTrackingProcess", unsafe extern "C" fn(Session, u32) -> i32);
-        let register = sym!("pmRegisterDynamicQuery", unsafe extern "C" fn(Session, *mut Query, *mut QueryElement, u64, f64, f64) -> i32);
-        let free = sym!("pmFreeDynamicQuery", unsafe extern "C" fn(Query) -> i32);
-        let poll = sym!("pmPollDynamicQuery", unsafe extern "C" fn(Query, u32, *mut u8, *mut u32) -> i32);
-        let get_root = sym!("pmGetIntrospectionRoot", unsafe extern "C" fn(Session, *mut *const IntrospectionRoot) -> i32);
-        let free_root = sym!("pmFreeIntrospectionRoot", unsafe extern "C" fn(*const IntrospectionRoot) -> i32);
-        let set_polling = sym!("pmSetTelemetryPollingPeriod", unsafe extern "C" fn(Session, u32, u32) -> i32);
-        let mut session = null_mut();
-        if open(&mut session) != 0 || session.is_null() { return None; }
-        let mut pm = Self { _dll: dll, session, query: null_mut(), pid: 0, elements: Vec::new(), kinds: Vec::new(), blob: vec![0; 64], gpu_device_id: None, system_device_id: None, gpu_supported: Vec::new(), system_supported: Vec::new(), close, start, stop, register, free, poll, get_root, free_root, set_polling };
-        let _ = (pm.set_polling)(pm.session, 0, 1000);
-        pm.inspect_devices();
-        Some(pm)
-    }
-
-    unsafe fn inspect_devices(&mut self) {
-        let mut root: *const IntrospectionRoot = null_mut();
-        if (self.get_root)(self.session, &mut root) != 0 || root.is_null() { return; }
-        let root_ref = &*root;
-        let mut intel_gpus: Vec<(u32, Vec<i32>)> = Vec::new();
-        if !root_ref.devices.is_null() {
-            let devices = &*root_ref.devices;
-            for i in 0..devices.size {
-                let p = *devices.data.add(i);
-                if p.is_null() { continue; }
-                let d = &*(p as *const IntrospectionDevice);
-                if d.kind == 1 && d.vendor == 0 { intel_gpus.push((d.id, Vec::new())); }
-                if d.kind == 2 && self.system_device_id.is_none() { self.system_device_id = Some(d.id); }
-            }
-        }
-        if !root_ref.metrics.is_null() {
-            let metrics = &*root_ref.metrics;
-            for i in 0..metrics.size {
-                let p = *metrics.data.add(i);
-                if p.is_null() { continue; }
-                let m = &*(p as *const IntrospectionMetric);
-                if m.device_info.is_null() { continue; }
-                let infos = &*m.device_info;
-                for j in 0..infos.size {
-                    let q = *infos.data.add(j);
-                    if q.is_null() { continue; }
-                    let info = &*(q as *const DeviceMetricInfo);
-                    if info.availability == 0 && info.array_size > 0 {
-                        if let Some((_, supported)) = intel_gpus.iter_mut().find(|(id, _)| *id == info.device_id) { supported.push(m.id); }
-                        if Some(info.device_id) == self.system_device_id { self.system_supported.push(m.id); }
-                    }
-                }
-            }
-        }
-        if let Some((id, supported)) = intel_gpus.into_iter().max_by_key(|(_, supported)| supported.len()) {
-            self.gpu_device_id = Some(id);
-            self.gpu_supported = supported;
-        }
-        (self.free_root)(root);
-    }
-
-    unsafe fn track(&mut self, pid: u32) -> Result<(), String> {
-        if pid == 0 || pid == GetCurrentProcessId() { return Ok(()); }
-        if self.pid == pid && !self.query.is_null() { return Ok(()); }
-        self.clear_query();
-        if self.pid != 0 { (self.stop)(self.session, self.pid); }
-        self.pid = 0;
-        if (self.start)(self.session, pid) != 0 { return Err("PresentMon could not track this app".into()); }
-        self.pid = pid;
-        self.elements.clear();
-        self.kinds.clear();
-        let mut add = |kind: MetricKind, metric: i32, device: u32| {
-            self.kinds.push(kind);
-            self.elements.push(QueryElement { metric, stat: 1, device_id: device, ..Default::default() });
-        };
-        add(MetricKind::Fps, METRIC_DISPLAYED_FPS, 0);
-        add(MetricKind::FrameTime, METRIC_DISPLAYED_FRAME_TIME, 0);
-        drop(add);
-        self.kinds.push(MetricKind::LowFps);
-        self.elements.push(QueryElement { metric: METRIC_DISPLAYED_FRAME_TIME, stat: 2, ..Default::default() });
-        let mut add = |kind: MetricKind, metric: i32, device: u32| {
-            self.kinds.push(kind);
-            self.elements.push(QueryElement { metric, stat: 1, device_id: device, ..Default::default() });
-        };
-        if let Some(id) = self.gpu_device_id {
-            for (metric, kind) in [
-                (METRIC_GPU_UTILIZATION, MetricKind::Gpu), (METRIC_GPU_TEMPERATURE, MetricKind::GpuTemp),
-                (METRIC_GPU_FREQUENCY, MetricKind::GpuClock), (METRIC_GPU_POWER, MetricKind::GpuPower),
-                (METRIC_GPU_FAN, MetricKind::Fan), (METRIC_GPU_MEM_USED, MetricKind::VramUsed),
-                (METRIC_GPU_MEM_SIZE, MetricKind::VramTotal),
-            ] { if self.gpu_supported.contains(&metric) { add(kind, metric, id); } }
-        }
-        if let Some(id) = self.system_device_id {
-            if self.system_supported.contains(&METRIC_CPU_TEMPERATURE) { add(MetricKind::CpuTemp, METRIC_CPU_TEMPERATURE, id); }
-            if self.system_supported.contains(&METRIC_CPU_POWER) { add(MetricKind::CpuPower, METRIC_CPU_POWER, id); }
-        }
-        if (self.register)(self.session, &mut self.query, self.elements.as_mut_ptr(), self.elements.len() as u64, 1000.0, 1064.0) != 0 {
-            self.query = null_mut(); (self.stop)(self.session, pid); self.pid = 0;
-            return Err("PresentMon rejected the telemetry query".into());
-        }
-        let size = self.elements.iter().map(|e| e.data_offset + e.data_size).max().unwrap_or(0) as usize;
-        self.blob.resize(size.max(64), 0);
-        Ok(())
-    }
-
-    unsafe fn clear_query(&mut self) {
-        if !self.query.is_null() { (self.free)(self.query); self.query = null_mut(); }
-    }
-
-    unsafe fn sample(&mut self, pid: u32) -> (Metrics, String) {
-        if let Err(e) = self.track(pid) { return (Metrics::default(), e); }
-        if self.query.is_null() { return (Metrics::default(), "Waiting for game frames…".into()); }
-        let mut chains = 1;
-        let poll_status = (self.poll)(self.query, self.pid, self.blob.as_mut_ptr(), &mut chains);
-        if poll_status != 0 { return (Metrics::default(), format!("PresentMon poll error {poll_status}")); }
-        if chains == 0 { return (Metrics::default(), "Waiting for game frames…".into()); }
-        let mut out = Metrics::default();
-        for (kind, e) in self.kinds.iter().zip(&self.elements) {
-            if e.data_size < 8 || e.data_offset as usize + 8 > self.blob.len() { continue; }
-            let n = f64::from_ne_bytes(self.blob[e.data_offset as usize..e.data_offset as usize + 8].try_into().unwrap_or([0; 8]));
-            let v = if n.is_finite() && n >= 0.0 { Some(n) } else { None };
-            match kind { MetricKind::Fps => out.fps=v, MetricKind::LowFps => if let Some(ms) = v.filter(|x| *x > 0.0) { out.low_fps=Some(1000.0 / ms) }, MetricKind::FrameTime => out.frame_time=v,
-                MetricKind::Gpu => out.gpu=v, MetricKind::GpuTemp => out.temp=v,
-                MetricKind::GpuClock => out.gpu_clock=v, MetricKind::GpuPower => out.gpu_power=v,
-                MetricKind::Fan => out.fan=v, MetricKind::VramUsed => out.vram_used=v,
-                MetricKind::VramTotal => out.vram_total=v, MetricKind::CpuTemp => out.cpu_temp=v, MetricKind::CpuPower => out.cpu_power=v }
-        }
-        (out, if out.fps.is_some() { "Tracking focused game".into() } else { "Waiting for game frames…".into() })
-    }
-}
-
-impl Drop for PresentMon {
-    fn drop(&mut self) { unsafe { self.clear_query(); if self.pid != 0 { (self.stop)(self.session, self.pid); } (self.close)(self.session); } }
-}
-
-struct AppState { metrics: Metrics, status: String, presentmon: Option<PresentMon>, presentmon_retry_ticks: u8, cpu_last: Option<(u64, u64)>, config: OverlayConfig, cpu_temp_supported: bool, cpu_sensor: Option<cpu_temp::CpuTemp>, cpu_sensor_retry_ticks: u8, cpu_sensor_message: String, overlay_hwnd: HWND, background_hwnd: HWND, settings_hwnd: HWND, opacity_dragging: bool, text_opacity_dragging: bool, font_dragging: bool, position_drag_axis: u8 }
 impl Default for AppState {
-    fn default() -> Self { Self { metrics: Metrics::default(), status: "Connecting to Intel telemetry…".into(), presentmon: None, presentmon_retry_ticks: 0, cpu_last: None, config: OverlayConfig::load(), cpu_temp_supported: false, cpu_sensor: None, cpu_sensor_retry_ticks: 0, cpu_sensor_message: "CPU driver needed".into(), overlay_hwnd: null_mut(), background_hwnd: null_mut(), settings_hwnd: null_mut(), opacity_dragging: false, text_opacity_dragging: false, font_dragging: false, position_drag_axis: 0 } }
+    fn default() -> Self {
+        Self {
+            metrics: Metrics::default(),
+            status: "Waiting for game frames…".into(),
+            fps_tracker: None,
+            fps_error: None,
+            intel_gpu: None,
+            native_cpu: None,
+            cpu_last: None,
+            config: OverlayConfig::load(),
+            cpu_sensor: None,
+            updater: updater::Updater::new(),
+            last_update_check: None,
+            prompted_update_version: None,
+            update_prompt_pending: false,
+            overlay_hwnd: null_mut(),
+            settings_hwnd: null_mut(),
+            last_overlay_size: (320, 36),
+            opacity_dragging: false,
+            text_opacity_dragging: false,
+            font_dragging: false,
+            position_drag_axis: 0,
+        }
+    }
 }
 thread_local! { static STATE: RefCell<AppState> = RefCell::new(AppState::default()); }
 
+fn enable_dpi_awareness() {
+    unsafe {
+        if let Ok(user32) = Library::new("user32.dll") {
+            type SetDpiCtx = unsafe extern "system" fn(*mut c_void) -> i32;
+            if let Ok(func) = user32.get::<SetDpiCtx>(b"SetProcessDpiAwarenessContext\0") {
+                let per_monitor_v2 = -4isize as *mut c_void;
+                let _ = func(per_monitor_v2);
+            }
+        }
+    }
+}
+
 fn main() {
     if std::env::args().any(|arg| arg == "--diagnostics") {
+        println!("Intel GPU Overlay v{}", updater::CURRENT_VERSION);
         unsafe {
-            match PresentMon::load() {
-                Some(pm) => {
-                    println!("PresentMon API: connected");
-                    println!("Intel GPU adapter: {:?}", pm.gpu_device_id);
-                    println!("GPU telemetry available: usage={}, temp={}, clock={}, power={}, fan RPM={}, VRAM used={}",
-                        pm.gpu_supported.contains(&METRIC_GPU_UTILIZATION), pm.gpu_supported.contains(&METRIC_GPU_TEMPERATURE),
-                        pm.gpu_supported.contains(&METRIC_GPU_FREQUENCY), pm.gpu_supported.contains(&METRIC_GPU_POWER),
-                        pm.gpu_supported.contains(&METRIC_GPU_FAN), pm.gpu_supported.contains(&METRIC_GPU_MEM_USED));
-                    println!("System device: {:?}; CPU power available: {}; CPU temperature available: {}", pm.system_device_id,
-                        pm.system_supported.contains(&METRIC_CPU_POWER), pm.system_supported.contains(&METRIC_CPU_TEMPERATURE));
+            match intel_gpu::IntelGpu::open() {
+                Some(mut gpu) => {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let s = gpu.sample();
+                    println!(
+                        "Intel GPU (native IGCL/D3DKMT): igcl={}, vram={}, usage={:?}, temp={:?}, clock={:?}, power={:?}, fan={:?}, vram_used={:?}, vram_total={:?}",
+                        gpu.is_igcl_connected(),
+                        gpu.is_vram_connected(),
+                        s.usage,
+                        s.temp,
+                        s.clock_mhz,
+                        s.power_w,
+                        s.fan_rpm,
+                        s.vram_used,
+                        s.vram_total
+                    );
                 }
-                None => println!("PresentMon API could not be loaded or opened."),
+                None => println!("Intel GPU (native IGCL/D3DKMT): not available"),
+            }
+            match fps_etw::FpsTracker::start() {
+                Ok(_etw) => println!("Windows ETW FPS capture: ready"),
+                Err(err) => println!("Windows ETW FPS capture: {err}"),
+            }
+            let mut ncpu = native_cpu::NativeCpu::open();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            println!(
+                "Windows Native CPU: emi_power={} ({:?} W), acpi_temp={} ({:?} C)",
+                ncpu.has_emi_power(),
+                ncpu.sample_power(),
+                ncpu.has_acpi_temp(),
+                ncpu.sample_temp()
+            );
+            match cpu_temp::CpuTemp::open() {
+                Ok(mut sensor) => {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    println!(
+                        "Optional PawnIO CPU sensor: connected (temp={:?}, power={:?})",
+                        sensor.sample(),
+                        sensor.sample_power()
+                    );
+                }
+                Err(error) => println!("Optional PawnIO CPU sensor: {error}"),
             }
         }
         return;
     }
+    enable_dpi_awareness();
     load_private_fonts();
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name: Vec<u16> = "ArcOverlayWindow\0".encode_utf16().collect();
         let wc = WNDCLASSW { style: CS_HREDRAW | CS_VREDRAW, lpfnWndProc: Some(window_proc), hInstance: instance, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class_name.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
-        let background_class: Vec<u16> = "ArcOverlayBackgroundWindow\0".encode_utf16().collect();
-        let bwc = WNDCLASSW { style: CS_HREDRAW | CS_VREDRAW, lpfnWndProc: Some(background_window_proc), hInstance: instance, lpszClassName: background_class.as_ptr(), ..zeroed() };
-        RegisterClassW(&bwc);
         let settings_class: Vec<u16> = "ArcOverlaySettingsWindow\0".encode_utf16().collect();
         let swc = WNDCLASSW { style: CS_HREDRAW | CS_VREDRAW, lpfnWndProc: Some(settings_window_proc), hInstance: instance, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: settings_class.as_ptr(), ..zeroed() };
         RegisterClassW(&swc);
         let config = OverlayConfig::load();
-        let (width, height) = overlay_size(config);
-        let x = if config.x < 0 { GetSystemMetrics(SM_CXSCREEN) - width - 24 } else { config.x };
-        let background_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, background_class.as_ptr(), background_class.as_ptr(), WS_POPUP, x, config.y, width, height, null_mut(), null_mut(), instance, null_mut());
-        if background_hwnd.is_null() { return; }
-        let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name.as_ptr(), class_name.as_ptr(), WS_POPUP, x, config.y, width, height, null_mut(), null_mut(), instance, null_mut());
-        if hwnd.is_null() { DestroyWindow(background_hwnd); return; }
-        SetLayeredWindowAttributes(background_hwnd, 0, config.opacity, LWA_ALPHA);
-        SetLayeredWindowAttributes(hwnd, 0x000000, config.text_opacity, LWA_COLORKEY | LWA_ALPHA);
-        let settings_x = (GetSystemMetrics(SM_CXSCREEN) - SETTINGS_WIDTH) / 2;
-        let settings_y = (GetSystemMetrics(SM_CYSCREEN) - SETTINGS_HEIGHT) / 2;
+        let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name.as_ptr(), class_name.as_ptr(), WS_POPUP, 0, config.y, 1, 1, null_mut(), null_mut(), instance, null_mut());
+        if hwnd.is_null() { return; }
+        let settings_x = ((GetSystemMetrics(SM_CXSCREEN) - SETTINGS_WIDTH) / 2).max(0);
+        let settings_y = ((GetSystemMetrics(SM_CYSCREEN) - SETTINGS_HEIGHT) / 2).max(0);
         let settings_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW, settings_class.as_ptr(), settings_class.as_ptr(), WS_POPUP, settings_x, settings_y, SETTINGS_WIDTH, SETTINGS_HEIGHT, hwnd, null_mut(), instance, null_mut());
         if settings_hwnd.is_null() { DestroyWindow(hwnd); return; }
         SetLayeredWindowAttributes(settings_hwnd, 0, 248, LWA_ALPHA);
@@ -370,25 +256,38 @@ fn main() {
         RegisterHotKey(hwnd, QUIT_HOTKEY_ID, MOD_ALT | MOD_CONTROL, 0x51);
         RegisterHotKey(hwnd, SETTINGS_HOTKEY_ID, MOD_ALT, 0x5A);
         SetTimer(hwnd, TIMER_ID, 1000, None);
-        ShowWindow(background_hwnd, SW_SHOWNOACTIVATE);
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         STATE.with(|s| {
             let mut s = s.borrow_mut();
             s.overlay_hwnd = hwnd;
-            s.background_hwnd = background_hwnd;
             s.settings_hwnd = settings_hwnd;
-            s.presentmon = PresentMon::load();
-            s.cpu_temp_supported = s.presentmon.as_ref().is_some_and(|pm| pm.system_supported.contains(&METRIC_CPU_TEMPERATURE));
-            if s.presentmon.is_none() { s.status = "Intel PresentMon service/API not found".into(); }
-            match cpu_temp::CpuTemp::open() {
-                Ok(sensor) => { s.cpu_sensor = Some(sensor); s.cpu_sensor_message = "CPU sensor ready".into(); }
-                Err(error) => s.cpu_sensor_message = if error.contains("not installed") { "CPU driver needed".into() } else if error.contains("Could not open") { "Run overlay as admin".into() } else { "CPU sensor unavailable".into() },
+            s.intel_gpu = intel_gpu::IntelGpu::open();
+            s.native_cpu = Some(native_cpu::NativeCpu::open());
+            match fps_etw::FpsTracker::start() {
+                Ok(tracker) => s.fps_tracker = Some(tracker),
+                Err(err) => {
+                    s.status = err.clone();
+                    s.fps_error = Some(err);
+                }
+            }
+            // Optional fallback for desktop CPU temperature when Windows ACPI exposes no zone.
+            if let Ok(sensor) = cpu_temp::CpuTemp::open() {
+                s.cpu_sensor = Some(sensor);
             }
         });
-        let ask_to_install_presentmon = STATE.with(|s| s.borrow().presentmon.is_none());
-        if ask_to_install_presentmon { prompt_and_install_presentmon(); }
-        let ask_to_install = STATE.with(|s| !s.borrow().cpu_temp_supported && s.borrow().cpu_sensor.is_none() && s.borrow().cpu_sensor_message == "CPU driver needed");
-        if ask_to_install { prompt_and_install_cpu_sensor(); }
+        render_overlay();
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let auto_update = STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.config.auto_update {
+                s.last_update_check = Some(Instant::now());
+                Some(s.updater.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(updater) = auto_update {
+            updater.check_async(hwnd as usize, WM_APP_UPDATE_READY, false, 4);
+        }
         let mut msg: MSG = zeroed();
         loop {
             let result = GetMessageW(&mut msg, null_mut(), 0, 0);
@@ -399,15 +298,25 @@ fn main() {
         UnregisterHotKey(hwnd, HOTKEY_ID);
         UnregisterHotKey(hwnd, QUIT_HOTKEY_ID);
         UnregisterHotKey(hwnd, SETTINGS_HOTKEY_ID);
-        STATE.with(|s| drop(s.borrow_mut().presentmon.take()));
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            drop(s.fps_tracker.take());
+            drop(s.intel_gpu.take());
+            drop(s.native_cpu.take());
+            drop(s.cpu_sensor.take());
+        });
     }
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY if wparam == HOTKEY_ID as usize => {
-            let background = STATE.with(|s| s.borrow().background_hwnd);
-            if IsWindowVisible(hwnd) != 0 { ShowWindow(hwnd, SW_HIDE); ShowWindow(background, SW_HIDE); } else { ShowWindow(background, SW_SHOWNOACTIVATE); ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+            if IsWindowVisible(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+            } else {
+                render_overlay();
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             0
         }
         WM_HOTKEY if wparam == SETTINGS_HOTKEY_ID as usize => {
@@ -419,124 +328,177 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         WM_HOTKEY if wparam == QUIT_HOTKEY_ID as usize => { DestroyWindow(hwnd); 0 }
+        WM_APP_UPDATE_READY => {
+            let manual = wparam != 0;
+            let settings = STATE.with(|s| s.borrow().settings_hwnd);
+            if !settings.is_null() { InvalidateRect(settings, null_mut(), 1); }
+            let status = STATE.with(|s| s.borrow().updater.status());
+            if let updater::UpdateStatus::Available(info) = status {
+                let should_prompt = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    if manual {
+                        s.prompted_update_version = Some(info.version.clone());
+                        s.update_prompt_pending = false;
+                        true
+                    } else if s.prompted_update_version.as_deref() == Some(info.version.as_str()) {
+                        false
+                    } else if s.metrics.fps.is_none() {
+                        s.prompted_update_version = Some(info.version.clone());
+                        s.update_prompt_pending = false;
+                        true
+                    } else {
+                        s.update_prompt_pending = true;
+                        false
+                    }
+                });
+                if should_prompt {
+                    prompt_and_install_update(hwnd, &info);
+                }
+            }
+            0
+        }
         WM_TIMER if wparam == TIMER_ID => {
-            // The PresentMon API is polled from the UI thread at 1 Hz.
             let fg = GetForegroundWindow();
             let mut pid = 0;
             if !fg.is_null() { GetWindowThreadProcessId(fg, &mut pid); }
+            let self_pid = GetCurrentProcessId();
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
-                if s.presentmon.is_none() {
-                    s.presentmon_retry_ticks = s.presentmon_retry_ticks.saturating_add(1);
-                    if s.presentmon_retry_ticks >= 5 {
-                        s.presentmon_retry_ticks = 0;
-                        s.presentmon = PresentMon::load();
-                        if s.presentmon.is_some() { s.status = "Intel PresentMon connected".into(); }
+                let mut metrics = Metrics::default();
+
+                // 1. Native Windows ETW FPS / 1% Low / Frame Time.
+                if let Some(tracker) = s.fps_tracker.as_ref() {
+                    if pid != 0 && pid != self_pid {
+                        tracker.set_target_pid(pid);
                     }
-                }
-                if let Some((metrics, status)) = s.presentmon.as_mut().map(|pm| pm.sample(pid)) {
-                    s.metrics = metrics;
-                    s.status = status;
-                }
-                if s.metrics.cpu_temp.is_none() {
-                    if let Some(sensor) = s.cpu_sensor.as_ref() {
-                        s.metrics.cpu_temp = sensor.sample();
-                        if s.metrics.cpu_temp.is_none() { s.cpu_sensor_message = "CPU sensor not ready".into(); }
+                    let fps = tracker.sample();
+                    metrics.fps = fps.fps;
+                    metrics.low_fps = fps.low_fps;
+                    metrics.frame_time = fps.frame_time_ms;
+                    s.status = if metrics.fps.is_some() {
+                        "Tracking focused game".into()
                     } else {
-                        s.cpu_sensor_retry_ticks = s.cpu_sensor_retry_ticks.saturating_add(1);
-                        if s.cpu_sensor_retry_ticks >= 5 {
-                            s.cpu_sensor_retry_ticks = 0;
-                            match cpu_temp::CpuTemp::open() {
-                                Ok(sensor) => { s.cpu_sensor = Some(sensor); s.cpu_sensor_message = "CPU sensor ready".into(); }
-                                Err(error) => s.cpu_sensor_message = if error.contains("not installed") { "CPU driver needed".into() } else if error.contains("Could not open") { "Run overlay as admin".into() } else { "CPU sensor unavailable".into() },
-                            }
-                        }
+                        "Waiting for game frames…".into()
+                    };
+                } else if let Some(err) = s.fps_error.as_ref() {
+                    s.status = err.clone();
+                }
+
+                // 2. Native Intel GPU driver telemetry (ControlLib.dll + DXGI/D3DKMT).
+                if let Some(gpu) = s.intel_gpu.as_mut() {
+                    let g = gpu.sample();
+                    metrics.gpu = g.usage;
+                    metrics.temp = g.temp;
+                    metrics.gpu_clock = g.clock_mhz;
+                    metrics.gpu_power = g.power_w;
+                    metrics.fan = g.fan_rpm;
+                    metrics.vram_used = g.vram_used;
+                    metrics.vram_total = g.vram_total;
+                }
+
+                // 3. Native Windows CPU sensors (EMI power + ACPI thermal zone), with optional PawnIO fallback.
+                if let Some(ncpu) = s.native_cpu.as_mut() {
+                    metrics.cpu_power = ncpu.sample_power();
+                    metrics.cpu_temp = ncpu.sample_temp();
+                }
+                if let Some(sensor) = s.cpu_sensor.as_mut() {
+                    if metrics.cpu_temp.is_none() {
+                        metrics.cpu_temp = sensor.sample();
+                    }
+                    if metrics.cpu_power.is_none() {
+                        metrics.cpu_power = sensor.sample_power();
                     }
                 }
-                s.metrics.cpu = cpu_usage(&mut s.cpu_last);
-                s.metrics.ram = ram_usage();
+
+                // 4. Native Windows CPU usage and system RAM.
+                metrics.cpu = cpu_usage(&mut s.cpu_last);
+                metrics.ram = ram_usage();
+                s.metrics = metrics;
             });
-            InvalidateRect(hwnd, null_mut(), 1);
+            // Periodic background update check and deferred prompt once out of a fullscreen game.
+            let periodic_updater = STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.config.auto_update
+                    && s.last_update_check.is_none_or(|t| t.elapsed().as_secs() >= UPDATE_CHECK_INTERVAL_SECS)
+                {
+                    s.last_update_check = Some(Instant::now());
+                    Some(s.updater.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(updater) = periodic_updater {
+                updater.check_async(hwnd as usize, WM_APP_UPDATE_READY, false, 0);
+            }
+            let pending_update = STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.update_prompt_pending && s.metrics.fps.is_none() {
+                    if let updater::UpdateStatus::Available(info) = s.updater.status() {
+                        s.update_prompt_pending = false;
+                        s.prompted_update_version = Some(info.version.clone());
+                        return Some(info);
+                    }
+                    s.update_prompt_pending = false;
+                }
+                None
+            });
+            if let Some(info) = pending_update {
+                prompt_and_install_update(hwnd, &info);
+            }
+            if IsWindowVisible(hwnd) != 0 {
+                render_overlay();
+            }
             0
         }
-        WM_PAINT => { paint(hwnd); 0 }
         WM_DESTROY => { PostQuitMessage(0); 0 }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-unsafe extern "system" fn background_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let background = CreateSolidBrush(0x00131313);
-            FillRect(hdc, &ps.rcPaint, background);
-            DeleteObject(background as _);
-            EndPaint(hwnd, &ps);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+struct MetricItem {
+    label: &'static str,
+    value: String,
+    template: &'static str,
 }
 
-fn visible_metrics(config: OverlayConfig) -> Vec<(&'static str, Option<String>)> {
+fn visible_metrics(config: OverlayConfig) -> Vec<MetricItem> {
     let state = STATE.with(|s| s.borrow().metrics);
-    let temp_msg = STATE.with(|s| s.borrow().cpu_sensor_message.clone());
+    let vram_val = state.vram_used.map(|v| {
+        const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        match state.vram_total.filter(|total| *total > 0.0) {
+            Some(total) => format!("{:.1} / {:.1} GB", v / BYTES_PER_GB, total / BYTES_PER_GB),
+            None => format!("{:.1} GB", v / BYTES_PER_GB),
+        }
+    }).unwrap_or_else(|| "--".into());
     let all = [
-        (config.fps, "FPS", state.fps.map(|v| format!("{v:.0}"))),
-        (config.low_fps, "1% LOW", state.low_fps.map(|v| format!("{v:.0}"))),
-        (config.frame_time, "FRAME TIME", state.frame_time.map(|v| format!("{v:.1} ms"))),
-        (config.cpu, "CPU", state.cpu.map(|v| format!("{v:.0}%"))),
-        (config.cpu_temp, "CPU TEMP", state.cpu_temp.map(|v| format!("{v:.0}°C")).or(Some(temp_msg))),
-        (config.cpu_power, "CPU POWER", state.cpu_power.map(|v| format!("{v:.0} W"))),
-        (config.gpu, "GPU", state.gpu.map(|v| format!("{v:.0}%"))),
-        (config.temp, "GPU TEMP", state.temp.map(|v| format!("{v:.0}°C"))),
-        (config.clock, "GPU CLOCK", state.gpu_clock.map(|v| format!("{v:.0} MHz"))),
-        (config.power, "GPU POWER", state.gpu_power.map(|v| format!("{v:.0} W"))),
-        (config.fan, "GPU FAN", state.fan.map(|v| format!("{v:.0} RPM"))),
-        (config.vram, "VRAM", state.vram_used.map(|v| {
-            const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
-            match state.vram_total.filter(|total| *total > 0.0) {
-                Some(total) => format!("{:.1} / {:.1} GB", v / BYTES_PER_GB, total / BYTES_PER_GB),
-                None => format!("{:.1} GB", v / BYTES_PER_GB),
-            }
-        })),
-        (config.ram, "RAM", state.ram.map(|v| format!("{v:.0}%"))),
+        (config.fps, "FPS", state.fps.map(|v| format!("{v:.0}")).unwrap_or_else(|| "--".into()), "000"),
+        (config.low_fps, "1% LOW", state.low_fps.map(|v| format!("{v:.0}")).unwrap_or_else(|| "--".into()), "000"),
+        (config.frame_time, "FRAME TIME", state.frame_time.map(|v| format!("{v:.1} ms")).unwrap_or_else(|| "--".into()), "00.0 ms"),
+        (config.cpu, "CPU", state.cpu.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "--".into()), "00%"),
+        (config.cpu_temp, "CPU TEMP", state.cpu_temp.map(|v| format!("{v:.0}°C")).unwrap_or_else(|| "--".into()), "00°C"),
+        (config.cpu_power, "CPU POWER", state.cpu_power.map(|v| format!("{v:.0} W")).unwrap_or_else(|| "--".into()), "000 W"),
+        (config.gpu, "GPU", state.gpu.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "--".into()), "00%"),
+        (config.temp, "GPU TEMP", state.temp.map(|v| format!("{v:.0}°C")).unwrap_or_else(|| "--".into()), "00°C"),
+        (config.clock, "GPU CLOCK", state.gpu_clock.map(|v| format!("{v:.0} MHz")).unwrap_or_else(|| "--".into()), "0000 MHz"),
+        (config.power, "GPU POWER", state.gpu_power.map(|v| format!("{v:.0} W")).unwrap_or_else(|| "--".into()), "000 W"),
+        (config.fan, "GPU FAN", state.fan.map(|v| format!("{v:.0} RPM")).unwrap_or_else(|| "--".into()), "0000 RPM"),
+        (config.vram, "VRAM", vram_val, "0.0 / 00.0 GB"),
+        (config.ram, "RAM", state.ram.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "--".into()), "00%"),
     ];
-    all.into_iter().filter_map(|(show, label, value)| show.then_some((label, value))).collect()
+    all.into_iter()
+        .filter_map(|(show, label, value, template)| show.then_some(MetricItem { label, value, template }))
+        .collect()
 }
 
-fn overlay_size(config: OverlayConfig) -> (i32, i32) {
-    let count = visible_metrics(config).len().max(1) as i32;
-    if config.horizontal {
-        let char_width = (config.font_size as i32 * 8 / 14).max(5);
-        let width = visible_metrics(config).iter().map(|(label, value)| {
-            let value = value.as_deref().unwrap_or("--");
-            (if config.labels { label.chars().count() as i32 * char_width + 8 } else { 0 })
-                + value.chars().count() as i32 * char_width + 10
-        }).sum::<i32>() + 16;
-        (width.max(100), config.font_size as i32 + 20 + if config.title { 24 } else { 0 } + if config.status { 20 } else { 0 })
-    } else {
-        let row_height = config.font_size as i32 + if config.labels { 16 } else { 14 };
-        let top = if config.title { 30 } else { 8 };
-        let width = if config.labels { (config.font_size as i32 * 22 + 12).max(320) } else { (config.font_size as i32 * 15 + 12).max(240) };
-        (width, top + count * row_height + 8 + if config.status { 20 } else { 0 })
-    }
+fn overlay_size() -> (i32, i32) {
+    STATE.with(|s| s.borrow().last_overlay_size)
 }
 
 fn apply_overlay_config(save: bool) {
-    let (config, hwnd, background, settings) = STATE.with(|s| { let s = s.borrow(); (s.config, s.overlay_hwnd, s.background_hwnd, s.settings_hwnd) });
+    let (config, settings) = STATE.with(|s| { let s = s.borrow(); (s.config, s.settings_hwnd) });
     if save { config.save(); }
-    if hwnd.is_null() { return; }
-    let (width, height) = overlay_size(config);
-    let x = if config.x < 0 { unsafe { GetSystemMetrics(SM_CXSCREEN) - width - 24 } } else { config.x };
     unsafe {
-        SetLayeredWindowAttributes(background, 0, config.opacity, LWA_ALPHA);
-        SetLayeredWindowAttributes(hwnd, 0x000000, config.text_opacity, LWA_COLORKEY | LWA_ALPHA);
-        SetWindowPos(background, null_mut(), x, config.y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
-        SetWindowPos(hwnd, null_mut(), x, config.y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
-        InvalidateRect(hwnd, null_mut(), 1);
+        render_overlay();
         if !settings.is_null() { InvalidateRect(settings, null_mut(), 1); }
     }
 }
@@ -557,16 +519,15 @@ fn opacity_at(x: i32) -> u8 { ((x.clamp(36, 524) - 36) * 255 / 488) as u8 }
 fn font_size_at(x: i32) -> u8 { (10 + (x.clamp(36, 524) - 36) * 14 / 488) as u8 }
 
 fn position_at(x: i32, max: i32) -> i32 {
-    if max <= 0 { 0 } else { (x.clamp(100, 500) - 100) * max / 400 }
+    if max <= 0 { 0 } else { (x.clamp(64, 456) - 64) * max / 392 }
 }
 
 fn position_slider_x(value: i32, max: i32) -> i32 {
-    if max <= 0 { 100 } else { 100 + value.clamp(0, max) * 400 / max }
+    if max <= 0 { 64 } else { 64 + value.clamp(0, max) * 392 / max }
 }
 
 fn set_position_from_slider(axis: u8, slider_x: i32) {
-    let config = STATE.with(|s| s.borrow().config);
-    let (width, height) = overlay_size(config);
+    let (width, height) = overlay_size();
     let max_x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - width).max(0);
     let max_y = (unsafe { GetSystemMetrics(SM_CYSCREEN) } - height).max(-2);
     STATE.with(|s| {
@@ -577,55 +538,63 @@ fn set_position_from_slider(axis: u8, slider_x: i32) {
     apply_overlay_config(false);
 }
 
+const METRICS_TOP: i32 = 498;
+const METRICS_ROW_STEP: i32 = 25;
+const METRICS_ROW_HEIGHT: i32 = 22;
+
 unsafe extern "system" fn settings_window_proc(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let x = (lparam as u16 as i16) as i32;
     let y = ((lparam >> 16) as u16 as i16) as i32;
     match msg {
         WM_CLOSE => { ShowWindow(hwnd, SW_HIDE); 0 }
         WM_LBUTTONDOWN => {
-            if (164..=188).contains(&y) {
+            if (150..=172).contains(&y) {
                 STATE.with(|s| s.borrow_mut().opacity_dragging = true);
                 SetCapture(hwnd);
                 STATE.with(|s| s.borrow_mut().config.opacity = opacity_at(x));
                 apply_overlay_config(false);
-            } else if (204..=224).contains(&y) {
+            } else if (190..=212).contains(&y) {
                 STATE.with(|s| s.borrow_mut().font_dragging = true);
                 SetCapture(hwnd);
                 STATE.with(|s| s.borrow_mut().config.font_size = font_size_at(x));
                 apply_overlay_config(false);
-            } else if (246..=268).contains(&y) {
+            } else if (230..=252).contains(&y) {
                 STATE.with(|s| s.borrow_mut().text_opacity_dragging = true);
                 SetCapture(hwnd);
                 STATE.with(|s| s.borrow_mut().config.text_opacity = opacity_at(x));
                 apply_overlay_config(false);
-            } else if (448..=468).contains(&y) {
+            } else if (420..=442).contains(&y) {
                 STATE.with(|s| s.borrow_mut().position_drag_axis = 1);
                 SetCapture(hwnd);
                 set_position_from_slider(1, x);
-            } else if (496..=516).contains(&y) {
+            } else if (446..=468).contains(&y) {
                 STATE.with(|s| s.borrow_mut().position_drag_axis = 2);
                 SetCapture(hwnd);
                 set_position_from_slider(2, x);
-            } else if (100..=136).contains(&y) && x < 280 {
+            } else if (92..=124).contains(&y) && x < 280 {
                 update_config(|c| c.horizontal = true);
-            } else if (100..=136).contains(&y) && x >= 280 {
+            } else if (92..=124).contains(&y) && x >= 280 {
                 update_config(|c| c.horizontal = false);
-            } else if (280..=306).contains(&y) && x < 280 {
+            } else if (276..=302).contains(&y) && x < 280 {
                 choose_font(hwnd);
-            } else if (280..=306).contains(&y) && x >= 280 {
+            } else if (276..=302).contains(&y) && x >= 280 {
                 import_font(hwnd);
-            } else if (310..=336).contains(&y) {
+            } else if (308..=332).contains(&y) {
                 update_config(|c| c.labels = !c.labels);
-            } else if (340..=366).contains(&y) {
+            } else if (338..=362).contains(&y) {
                 update_config(|c| c.title = !c.title);
-            } else if (370..=396).contains(&y) {
+            } else if (368..=392).contains(&y) {
                 update_config(|c| c.status = !c.status);
-            } else if (542..=689).contains(&y) && x < 540 {
-                let row = (y - 542) / 21;
+            } else if (METRICS_TOP..METRICS_TOP + 7 * METRICS_ROW_STEP).contains(&y) && (28..=532).contains(&x) {
+                let row = (y - METRICS_TOP) / METRICS_ROW_STEP;
                 let col = usize::from(x >= 280);
                 let index = (row as usize) * 2 + col;
                 if index < 13 { update_config(|c| toggle_metric(c, index)); }
-            } else if (704..=744).contains(&y) {
+            } else if (704..=732).contains(&y) && x < 280 {
+                update_config(|c| c.auto_update = !c.auto_update);
+            } else if (704..=732).contains(&y) && x >= 280 {
+                handle_update_button();
+            } else if (746..=782).contains(&y) {
                 ShowWindow(hwnd, SW_HIDE);
             }
             InvalidateRect(hwnd, null_mut(), 1);
@@ -667,87 +636,132 @@ unsafe fn paint_settings(hwnd: HWND) {
     FillRect(hdc, &ps.rcPaint, background);
     DeleteObject(background as _);
     SetBkMode(hdc, TRANSPARENT as i32);
-    let config = STATE.with(|s| s.borrow().config);
-    let title_font = CreateFontW(26, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI\0".encode_utf16().collect::<Vec<_>>().as_ptr());
-    let body_font = CreateFontW(16, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI\0".encode_utf16().collect::<Vec<_>>().as_ptr());
-    let small_font = CreateFontW(13, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI\0".encode_utf16().collect::<Vec<_>>().as_ptr());
+    let (config, update_status) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.config, s.updater.status())
+    });
+    let ui_face = face_name_to_wide("Segoe UI");
+    let title_font = create_font(22, 700, 5, &ui_face);
+    let section_font = create_font(12, 700, 5, &ui_face);
+    let body_font = create_font(14, 500, 5, &ui_face);
+    let small_font = create_font(12, 500, 5, &ui_face);
     let old = SelectObject(hdc, title_font as _);
-    SetTextColor(hdc, INTEL_BLUE);
-    draw(hdc, 26, 20, "PERFORMANCE OVERLAY");
+    SetTextColor(hdc, 0x00FFAC42); // bright Intel Arc blue (#42ACFF)
+    draw(hdc, 28, 18, "PERFORMANCE OVERLAY");
+    SelectObject(hdc, small_font as _);
+    SetTextColor(hdc, 0x00B8B0A8);
+    draw(hdc, 28, 46, "Choose what appears in your game  ·  Alt+Z to close");
+
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, 0x00C8C0B8);
+    draw(hdc, 28, 72, "HUD STYLE");
     SelectObject(hdc, body_font as _);
+    draw_option(hdc, 28, 92, 272, 124, "Horizontal", config.horizontal);
+    draw_option(hdc, 288, 92, 532, 124, "Vertical", !config.horizontal);
+
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, 0x00C8C0B8);
+    draw(hdc, 28, 136, "BACKGROUND OPACITY");
+    SelectObject(hdc, small_font as _);
     SetTextColor(hdc, 0x00F2F2F2);
-    draw(hdc, 28, 58, "Choose what appears in your game  ·  Alt+Z to close");
-    draw(hdc, 28, 145, "OPACITY");
-    SelectObject(hdc, small_font as _);
-    let opacity_label = format!("{}%", config.opacity as u32 * 100 / 255);
-    draw(hdc, 494, 145, &opacity_label);
-    fill_box(hdc, 36, 174, 524, 180, 0x00383838);
+    draw_right(hdc, 532, 136, &format!("{}%", config.opacity as u32 * 100 / 255));
+    fill_box(hdc, 36, 158, 524, 164, 0x00383838);
     let knob_x = 36 + (config.opacity as i32 * 488 / 255);
-    fill_box(hdc, 36, 174, knob_x.clamp(36, 524), 180, INTEL_BLUE);
-    fill_box(hdc, knob_x - 6, 168, knob_x + 6, 186, INTEL_BLUE);
-    SelectObject(hdc, body_font as _);
-    draw(hdc, 28, 188, "FONT SIZE");
+    fill_box(hdc, 36, 158, knob_x.clamp(36, 524), 164, INTEL_BLUE);
+    fill_box(hdc, knob_x - 6, 152, knob_x + 6, 170, INTEL_BLUE);
+
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, 0x00C8C0B8);
+    draw(hdc, 28, 176, "FONT SIZE");
     SelectObject(hdc, small_font as _);
-    draw(hdc, 494, 188, &format!("{} px", config.font_size));
-    fill_box(hdc, 36, 210, 524, 216, 0x00383838);
+    SetTextColor(hdc, 0x00F2F2F2);
+    draw_right(hdc, 532, 176, &format!("{} px", config.font_size));
+    fill_box(hdc, 36, 198, 524, 204, 0x00383838);
     let font_knob_x = 36 + ((config.font_size.clamp(10, 24) as i32 - 10) * 488 / 14);
-    fill_box(hdc, 36, 210, font_knob_x, 216, INTEL_BLUE);
-    fill_box(hdc, font_knob_x - 6, 205, font_knob_x + 6, 221, INTEL_BLUE);
-    SelectObject(hdc, body_font as _);
-    draw(hdc, 28, 230, "TEXT OPACITY");
+    fill_box(hdc, 36, 198, font_knob_x, 204, INTEL_BLUE);
+    fill_box(hdc, font_knob_x - 6, 192, font_knob_x + 6, 210, INTEL_BLUE);
+
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, 0x00C8C0B8);
+    draw(hdc, 28, 216, "TEXT OPACITY");
     SelectObject(hdc, small_font as _);
-    draw(hdc, 494, 230, &format!("{}%", config.text_opacity as u32 * 100 / 255));
-    fill_box(hdc, 36, 254, 524, 260, 0x00383838);
+    SetTextColor(hdc, 0x00F2F2F2);
+    draw_right(hdc, 532, 216, &format!("{}%", config.text_opacity as u32 * 100 / 255));
+    fill_box(hdc, 36, 238, 524, 244, 0x00383838);
     let text_opacity_knob = 36 + (config.text_opacity as i32 * 488 / 255);
-    fill_box(hdc, 36, 254, text_opacity_knob.clamp(36, 524), 260, INTEL_BLUE);
-    fill_box(hdc, text_opacity_knob - 6, 248, text_opacity_knob + 6, 266, INTEL_BLUE);
+    fill_box(hdc, 36, 238, text_opacity_knob.clamp(36, 524), 244, INTEL_BLUE);
+    fill_box(hdc, text_opacity_knob - 6, 232, text_opacity_knob + 6, 250, INTEL_BLUE);
+
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, 0x00C8C0B8);
+    draw(hdc, 28, 258, "FONT FACE");
     SelectObject(hdc, body_font as _);
-    draw(hdc, 28, 78, "HUD STYLE");
-    draw_option(hdc, 28, 99, 252, 135, "HORIZONTAL", config.horizontal);
-    draw_option(hdc, 288, 99, 532, 135, "VERTICAL", !config.horizontal);
-    draw(hdc, 28, 272, "FONT FACE");
     let face_name = face_wide_to_string(&config.font_face);
     let face_label = if face_name.chars().count() > 20 { format!("Font: {}…", face_name.chars().take(19).collect::<String>()) } else { format!("Font: {face_name}") };
-    draw_option(hdc, 28, 280, 280, 306, &face_label, true);
-    draw_option(hdc, 288, 280, 532, 306, "Install font file", true);
-    draw_option(hdc, 28, 310, 532, 336, "Show metric labels", config.labels);
-    draw_option(hdc, 28, 340, 532, 366, "Show title", config.title);
-    draw_option(hdc, 28, 370, 532, 396, "Show status text", config.status);
-    let (overlay_width, overlay_height) = overlay_size(config);
+    draw_option(hdc, 28, 276, 272, 302, &face_label, true);
+    draw_option(hdc, 288, 276, 532, 302, "Install font file", true);
+    draw_option(hdc, 28, 308, 532, 332, "Show metric labels", config.labels);
+    draw_option(hdc, 28, 338, 532, 362, "Show title", config.title);
+    draw_option(hdc, 28, 368, 532, 392, "Show status text", config.status);
+
+    let (overlay_width, overlay_height) = overlay_size();
     let max_x = (GetSystemMetrics(SM_CXSCREEN) - overlay_width).max(0);
     let max_y = (GetSystemMetrics(SM_CYSCREEN) - overlay_height).max(-2);
     let current_x = if config.x < 0 { max_x.saturating_sub(24) } else { config.x.clamp(0, max_x) };
     let current_y = config.y.clamp(-2, max_y);
-    SelectObject(hdc, body_font as _);
-    SetTextColor(hdc, 0x00F2F2F2);
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, 0x00C8C0B8);
     draw(hdc, 28, 404, "HUD POSITION");
     SelectObject(hdc, small_font as _);
-    draw(hdc, 28, 427, "X");
-    draw(hdc, 28, 475, "Y");
-    SetTextColor(hdc, INTEL_BLUE);
-    draw(hdc, 470, 427, &format!("{current_x}px"));
-    draw(hdc, 470, 475, &format!("{current_y}px"));
-    fill_box(hdc, 100, 454, 500, 460, 0x00383838);
-    fill_box(hdc, 100, 454, position_slider_x(current_x, max_x), 460, INTEL_BLUE);
-    let x_knob = position_slider_x(current_x, max_x);
-    fill_box(hdc, x_knob - 6, 449, x_knob + 6, 465, INTEL_BLUE);
-    fill_box(hdc, 100, 502, 500, 508, 0x00383838);
-    fill_box(hdc, 100, 502, position_slider_x(current_y + 2, max_y + 2), 508, INTEL_BLUE);
-    let y_knob = position_slider_x(current_y + 2, max_y + 2);
-    fill_box(hdc, y_knob - 6, 497, y_knob + 6, 513, INTEL_BLUE);
-    SelectObject(hdc, body_font as _);
     SetTextColor(hdc, 0x00F2F2F2);
-    draw(hdc, 28, 524, "METRICS");
+    draw(hdc, 28, 424, "X");
+    draw(hdc, 28, 450, "Y");
+    SetTextColor(hdc, 0x00FFAC42);
+    draw_right(hdc, 532, 424, &format!("{current_x} px"));
+    draw_right(hdc, 532, 450, &format!("{current_y} px"));
+    fill_box(hdc, 64, 429, 456, 435, 0x00383838);
+    let x_knob = position_slider_x(current_x, max_x);
+    fill_box(hdc, 64, 429, x_knob, 435, INTEL_BLUE);
+    fill_box(hdc, x_knob - 6, 424, x_knob + 6, 440, INTEL_BLUE);
+    fill_box(hdc, 64, 455, 456, 461, 0x00383838);
+    let y_knob = position_slider_x(current_y + 2, max_y + 2);
+    fill_box(hdc, 64, 455, y_knob, 461, INTEL_BLUE);
+    fill_box(hdc, y_knob - 6, 450, y_knob + 6, 466, INTEL_BLUE);
+
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, 0x00C8C0B8);
+    draw(hdc, 28, 478, "METRICS");
+    SelectObject(hdc, body_font as _);
     let names = ["FPS", "1% low", "Frame time", "CPU usage", "CPU temperature", "CPU power", "GPU usage", "GPU temperature", "GPU clock", "GPU power", "GPU fan", "VRAM", "System RAM"];
     let enabled = [config.fps, config.low_fps, config.frame_time, config.cpu, config.cpu_temp, config.cpu_power, config.gpu, config.temp, config.clock, config.power, config.fan, config.vram, config.ram];
     for i in 0..13 {
         let col = (i % 2) as i32;
         let row = (i / 2) as i32;
-        draw_option(hdc, 28 + col * 260, 542 + row * 21, 252 + col * 260, 562 + row * 21, names[i], enabled[i]);
+        let top = METRICS_TOP + row * METRICS_ROW_STEP;
+        draw_option(hdc, 28 + col * 260, top, 272 + col * 260, top + METRICS_ROW_HEIGHT, names[i], enabled[i]);
     }
-    draw_option(hdc, 28, 704, 532, 744, "DONE", true);
+
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, 0x00C8C0B8);
+    draw(hdc, 28, 684, "UPDATES");
+    SelectObject(hdc, small_font as _);
+    SetTextColor(hdc, 0x009AA6B2);
+    draw_right(hdc, 532, 684, &format!("v{}", updater::CURRENT_VERSION));
+    SelectObject(hdc, body_font as _);
+    draw_option(hdc, 28, 704, 272, 732, "Auto-check updates", config.auto_update);
+    let (update_label, update_highlight) = match &update_status {
+        updater::UpdateStatus::Idle => ("Check for updates".to_string(), false),
+        updater::UpdateStatus::Checking => ("Checking…".to_string(), false),
+        updater::UpdateStatus::UpToDate => ("Up to date".to_string(), false),
+        updater::UpdateStatus::Available(info) => (format!("Install v{}", info.version), true),
+        updater::UpdateStatus::Installing(_) => ("Updating…".to_string(), true),
+        updater::UpdateStatus::Failed(_) => ("Check failed — Retry".to_string(), false),
+    };
+    draw_option(hdc, 288, 704, 532, 732, &update_label, update_highlight);
+
+    draw_option(hdc, 28, 746, 532, 782, "DONE", true);
     SelectObject(hdc, old);
-    DeleteObject(title_font as _); DeleteObject(body_font as _); DeleteObject(small_font as _);
+    DeleteObject(title_font as _); DeleteObject(section_font as _); DeleteObject(body_font as _); DeleteObject(small_font as _);
     EndPaint(hwnd, &ps);
 }
 
@@ -755,80 +769,390 @@ unsafe fn draw_option(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, la
     let fill = if enabled { 0x00242424 } else { 0x001A1A1A };
     fill_box(hdc, left, top, right, bottom, fill);
     if enabled { fill_box(hdc, left, top, left + 3, bottom, INTEL_BLUE); }
+    let (_, text_h) = measure_text(hdc, label);
+    let text_y = top + ((bottom - top) - text_h) / 2;
     SetTextColor(hdc, if enabled { 0x00FFFFFF } else { 0x009A9A9A });
-    draw(hdc, left + 12, top + 6, label);
+    draw(hdc, left + 12, text_y, label);
     let mark = if enabled { "●" } else { "○" };
-    SetTextColor(hdc, if enabled { INTEL_BLUE } else { 0x007A7A7A });
-    draw(hdc, right - 24, top + 5, mark);
+    let (mark_w, mark_h) = measure_text(hdc, mark);
+    let mark_y = top + ((bottom - top) - mark_h) / 2;
+    SetTextColor(hdc, if enabled { 0x00FFAC42 } else { 0x007A7A7A });
+    draw(hdc, right - mark_w - 10, mark_y, mark);
 }
 
 unsafe fn fill_box(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, color: u32) {
     let brush = CreateSolidBrush(color);
-    let rect = windows_sys::Win32::Foundation::RECT { left, top, right, bottom };
+    let rect = RECT { left, top, right, bottom };
     FillRect(hdc, &rect, brush);
     DeleteObject(brush as _);
 }
 
-unsafe fn paint(hwnd: HWND) {
-    let mut ps: PAINTSTRUCT = zeroed();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    // Black is the color key for this window; only text remains visible.
-    let background = CreateSolidBrush(0x00000000);
-    FillRect(hdc, &ps.rcPaint, background);
-    DeleteObject(background as _);
-    SetBkMode(hdc, TRANSPARENT as i32);
-    let (status, config) = STATE.with(|s| { let s=s.borrow(); (s.status.clone(), s.config) });
-    let items = visible_metrics(config);
-    let (width, _) = overlay_size(config);
-    let base_size = config.font_size.clamp(10, 24) as i32;
-    let title_font = CreateFontW(base_size + 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, config.font_face.as_ptr());
-    let value_font = CreateFontW(base_size + 3, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, config.font_face.as_ptr());
-    let horizontal_font = CreateFontW(base_size, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, config.font_face.as_ptr());
-    let label_font = CreateFontW((base_size - 2).max(8), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, config.font_face.as_ptr());
-    let old = SelectObject(hdc, title_font as _);
-    if config.horizontal {
-        let mut x = 10;
-        let y = if config.title { draw(hdc, 10, 5, "ARC PERFORMANCE"); 29 } else { 8 };
-        for (label, value) in items.iter() {
-            let shown = value.as_deref().unwrap_or("--");
-            if config.labels {
-                SelectObject(hdc, horizontal_font as _);
-                SetTextColor(hdc, 0x00FFFFFF);
-                draw(hdc, x, y, label);
-                x += (label.chars().count() as i32 * 8) + 8;
-            }
-            SelectObject(hdc, horizontal_font as _);
-            SetTextColor(hdc, 0x00FFFFFF);
-            draw(hdc, x, y, shown);
-            x += shown.chars().count() as i32 * 8 + 10;
-        }
+unsafe fn create_font(px: i32, weight: i32, quality: u32, face: &[u16; 32]) -> HFONT {
+    CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, quality, 0, face.as_ptr())
+}
+
+unsafe fn measure_text(hdc: HDC, text: &str) -> (i32, i32) {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut sz: SIZE = zeroed();
+    if !wide.is_empty() {
+        GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
+    }
+    (sz.cx, sz.cy)
+}
+
+unsafe fn draw_right(hdc: HDC, right_x: i32, y: i32, value: &str) {
+    let (w, _) = measure_text(hdc, value);
+    draw(hdc, right_x - w, y, value);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunStyle { Label, Value, Title, Status }
+
+struct TextRun {
+    x_2x: i32,
+    y_2x: i32,
+    text: String,
+    style: RunStyle,
+}
+
+#[inline]
+fn blend_over(dst: &mut u32, sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 0 { return; }
+    let sa32 = sa as u32;
+    let sp_r = (sr as u32 * sa32 + 127) / 255;
+    let sp_g = (sg as u32 * sa32 + 127) / 255;
+    let sp_b = (sb as u32 * sa32 + 127) / 255;
+    let d = *dst;
+    let da = (d >> 24) & 0xFF;
+    let dr = (d >> 16) & 0xFF;
+    let dg = (d >> 8) & 0xFF;
+    let db = d & 0xFF;
+    let inv = 255 - sa32;
+    let out_a = (sa32 + (da * inv + 127) / 255).min(255);
+    let out_r = (sp_r + (dr * inv + 127) / 255).min(out_a);
+    let out_g = (sp_g + (dg * inv + 127) / 255).min(out_a);
+    let out_b = (sp_b + (db * inv + 127) / 255).min(out_a);
+    *dst = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+}
+
+unsafe fn create_dib_32(hdc: HDC, width: i32, height: i32) -> Option<(HBITMAP, *mut u32)> {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: (width * height * 4) as u32,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [zeroed(); 1],
+    };
+    let mut bits: *mut c_void = null_mut();
+    let bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        if !bmp.is_null() { DeleteObject(bmp as _); }
+        None
     } else {
-        let top = if config.title { draw(hdc, 12, 7, "ARC PERFORMANCE"); 30 } else { 8 };
-        for (i, (label, value)) in items.iter().enumerate() {
-            let y = top + (i as i32) * if config.labels { 30 } else { 28 };
+        Some((bmp, bits as *mut u32))
+    }
+}
+
+unsafe fn render_overlay() {
+    let (hwnd, status, config) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.overlay_hwnd, s.status.clone(), s.config)
+    });
+    if hwnd.is_null() { return; }
+    let items = visible_metrics(config);
+
+    let screen_dc = GetDC(null_mut());
+    if screen_dc.is_null() { return; }
+    let out_dc = CreateCompatibleDC(screen_dc);
+    let scratch_dc = CreateCompatibleDC(screen_dc);
+    if out_dc.is_null() || scratch_dc.is_null() {
+        if !out_dc.is_null() { DeleteDC(out_dc); }
+        if !scratch_dc.is_null() { DeleteDC(scratch_dc); }
+        ReleaseDC(null_mut(), screen_dc);
+        return;
+    }
+
+    let base_size = config.font_size.clamp(10, 24) as i32;
+    let val_px = base_size;
+    let lbl_px = (base_size * 80 / 100).max(9);
+    let ttl_px = (base_size * 88 / 100).max(10);
+    let sts_px = (base_size * 78 / 100).max(9);
+
+    // 2x supersampled grayscale-AA fonts for crisp per-pixel alpha compositing.
+    let val_font = create_font(val_px * 2, 700, 4, &config.font_face);
+    let lbl_font = create_font(lbl_px * 2, 600, 4, &config.font_face);
+    let ttl_font = create_font(ttl_px * 2, 700, 4, &config.font_face);
+    let sts_font = create_font(sts_px * 2, 500, 4, &config.font_face);
+    let old_font = SelectObject(scratch_dc, val_font as _);
+
+    let mut val_tm: TEXTMETRICW = zeroed();
+    GetTextMetricsW(scratch_dc, &mut val_tm);
+    SelectObject(scratch_dc, lbl_font as _);
+    let mut lbl_tm: TEXTMETRICW = zeroed();
+    GetTextMetricsW(scratch_dc, &mut lbl_tm);
+    SelectObject(scratch_dc, ttl_font as _);
+    let mut ttl_tm: TEXTMETRICW = zeroed();
+    GetTextMetricsW(scratch_dc, &mut ttl_tm);
+    let title_w = if config.title { (measure_text(scratch_dc, "ARC PERFORMANCE").0 + 1) / 2 } else { 0 };
+    SelectObject(scratch_dc, sts_font as _);
+    let mut sts_tm: TEXTMETRICW = zeroed();
+    GetTextMetricsW(scratch_dc, &mut sts_tm);
+    let status_w = if config.status { (measure_text(scratch_dc, &status).0 + 1) / 2 } else { 0 };
+
+    let val_h = ((val_tm.tmHeight + 1) / 2).max(base_size);
+    let lbl_baseline_offset_2x = val_tm.tmAscent - lbl_tm.tmAscent;
+
+    let mut measured: Vec<(i32, i32, i32)> = Vec::with_capacity(items.len());
+    for item in &items {
+        let lbl_w = if config.labels {
+            SelectObject(scratch_dc, lbl_font as _);
+            (measure_text(scratch_dc, item.label).0 + 1) / 2
+        } else { 0 };
+        SelectObject(scratch_dc, val_font as _);
+        let val_w = (measure_text(scratch_dc, &item.value).0 + 1) / 2;
+        let tmpl_w = (measure_text(scratch_dc, item.template).0 + 1) / 2;
+        measured.push((lbl_w, val_w, val_w.max(tmpl_w)));
+    }
+
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut dividers: Vec<(i32, i32, i32)> = Vec::new();
+    let (width, height) = if config.horizontal {
+        let pad_x = (base_size * 8 / 10).max(10);
+        let pad_y = (base_size * 4 / 10).max(6);
+        let label_gap = (base_size * 38 / 100).max(5);
+        let item_gap = (base_size * 12 / 10).max(16);
+        let title_h = if config.title { (ttl_tm.tmHeight + 1) / 2 + 5 } else { 0 };
+        let status_h = if config.status { (sts_tm.tmHeight + 1) / 2 + 5 } else { 0 };
+        let row_y = pad_y + title_h;
+
+        if config.title {
+            runs.push(TextRun { x_2x: pad_x * 2, y_2x: pad_y * 2, text: "ARC PERFORMANCE".into(), style: RunStyle::Title });
+        }
+        let mut x = pad_x;
+        for (i, (item, &(lbl_w, _val_w, slot_w))) in items.iter().zip(&measured).enumerate() {
+            if i > 0 {
+                let div_x = x + item_gap / 2;
+                dividers.push((div_x, row_y + val_h / 5, row_y + val_h - val_h / 6));
+                x += item_gap;
+            }
             if config.labels {
-                SelectObject(hdc, label_font as _);
-                SetTextColor(hdc, 0x00FFFFFF);
-                draw(hdc, 12, y + 7, label);
-                SelectObject(hdc, value_font as _);
-                SetTextColor(hdc, 0x00FFFFFF);
-                draw(hdc, width - 128, y, value.as_deref().unwrap_or("--"));
+                runs.push(TextRun { x_2x: x * 2, y_2x: row_y * 2 + lbl_baseline_offset_2x, text: item.label.into(), style: RunStyle::Label });
+                x += lbl_w + label_gap;
+            }
+            runs.push(TextRun { x_2x: x * 2, y_2x: row_y * 2, text: item.value.clone(), style: RunStyle::Value });
+            x += slot_w;
+        }
+        let total_w = (x + pad_x).max(title_w + pad_x * 2).max(status_w + pad_x * 2).max(80);
+        let total_h = pad_y + title_h + val_h + status_h + pad_y;
+        if config.status {
+            runs.push(TextRun { x_2x: pad_x * 2, y_2x: (row_y + val_h + 4) * 2, text: status.clone(), style: RunStyle::Status });
+        }
+        (total_w, total_h)
+    } else {
+        let pad_x = (base_size * 9 / 10).max(12);
+        let pad_y = (base_size * 6 / 10).max(8);
+        let col_gap = (base_size * 15 / 10).max(20);
+        let row_gap = (base_size * 45 / 100).max(6);
+        let row_step = val_h + row_gap;
+        let title_h = if config.title { (ttl_tm.tmHeight + 1) / 2 + 8 } else { 0 };
+        let status_h = if config.status { (sts_tm.tmHeight + 1) / 2 + 7 } else { 0 };
+        let max_lbl_w = measured.iter().map(|m| m.0).max().unwrap_or(0);
+        let max_slot_w = measured.iter().map(|m| m.2).max().unwrap_or(40);
+        let content_w = if config.labels { max_lbl_w + col_gap + max_slot_w } else { max_slot_w };
+        let total_w = (pad_x * 2 + content_w).max(title_w + pad_x * 2).max(status_w + pad_x * 2).max(120);
+        let rows = items.len().max(1) as i32;
+        let total_h = pad_y + title_h + (rows - 1) * row_step + val_h + status_h + pad_y;
+
+        if config.title {
+            runs.push(TextRun { x_2x: pad_x * 2, y_2x: pad_y * 2, text: "ARC PERFORMANCE".into(), style: RunStyle::Title });
+        }
+        for (i, (item, &(_lbl_w, val_w, _slot_w))) in items.iter().zip(&measured).enumerate() {
+            let y = pad_y + title_h + (i as i32) * row_step;
+            if config.labels {
+                runs.push(TextRun { x_2x: pad_x * 2, y_2x: y * 2 + lbl_baseline_offset_2x, text: item.label.into(), style: RunStyle::Label });
+                let val_x = (total_w - pad_x - val_w).max(pad_x);
+                runs.push(TextRun { x_2x: val_x * 2, y_2x: y * 2, text: item.value.clone(), style: RunStyle::Value });
             } else {
-                SelectObject(hdc, value_font as _);
-                SetTextColor(hdc, 0x00FFFFFF);
-                draw(hdc, 12, y, value.as_deref().unwrap_or("--"));
+                runs.push(TextRun { x_2x: pad_x * 2, y_2x: y * 2, text: item.value.clone(), style: RunStyle::Value });
+            }
+        }
+        if config.status {
+            let status_y = total_h - pad_y - (sts_tm.tmHeight + 1) / 2;
+            runs.push(TextRun { x_2x: pad_x * 2, y_2x: status_y * 2, text: status.clone(), style: RunStyle::Status });
+        }
+        (total_w, total_h)
+    };
+
+    let Some((out_bmp, out_ptr)) = create_dib_32(out_dc, width, height) else {
+        SelectObject(scratch_dc, old_font);
+        DeleteObject(val_font as _); DeleteObject(lbl_font as _); DeleteObject(ttl_font as _); DeleteObject(sts_font as _);
+        DeleteDC(out_dc); DeleteDC(scratch_dc); ReleaseDC(null_mut(), screen_dc);
+        return;
+    };
+    let Some((scratch_bmp, scratch_ptr)) = create_dib_32(scratch_dc, width * 2, height * 2) else {
+        SelectObject(scratch_dc, old_font);
+        DeleteObject(out_bmp as _);
+        DeleteObject(val_font as _); DeleteObject(lbl_font as _); DeleteObject(ttl_font as _); DeleteObject(sts_font as _);
+        DeleteDC(out_dc); DeleteDC(scratch_dc); ReleaseDC(null_mut(), screen_dc);
+        return;
+    };
+
+    let old_out_bmp = SelectObject(out_dc, out_bmp as _);
+    let old_scratch_bmp = SelectObject(scratch_dc, scratch_bmp as _);
+    let out_pixels = std::slice::from_raw_parts_mut(out_ptr, (width * height) as usize);
+    let scratch_pixels = std::slice::from_raw_parts_mut(scratch_ptr, ((width * 2) * (height * 2)) as usize);
+    out_pixels.fill(0);
+
+    // 1. Background panel with anti-aliased rounded corners and subtle inner hairline border.
+    if config.opacity > 0 {
+        let radius = 6.0_f32.min((height as f32) * 0.45);
+        let hw = width as f32 * 0.5;
+        let hh = height as f32 * 0.5;
+        let border_alpha = ((config.opacity as u32 * 26) / 255) as u8;
+        for y in 0..height {
+            let py = y as f32 + 0.5;
+            let dy = (py - hh).abs() - (hh - radius);
+            for x in 0..width {
+                let px = x as f32 + 0.5;
+                let dx = (px - hw).abs() - (hw - radius);
+                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov <= 0.0 { continue; }
+                let idx = (y * width + x) as usize;
+                let bg_a = (config.opacity as f32 * cov).round().clamp(0.0, 255.0) as u8;
+                blend_over(&mut out_pixels[idx], 17, 19, 24, bg_a);
+                if border_alpha > 0 && dist > -1.35 && dist < 0.35 {
+                    let edge = (1.0 - (dist + 0.5).abs()).clamp(0.0, 1.0) * cov;
+                    let ba = (border_alpha as f32 * edge).round().clamp(0.0, 255.0) as u8;
+                    blend_over(&mut out_pixels[idx], 255, 255, 255, ba);
+                }
             }
         }
     }
-    if config.status {
-        SelectObject(hdc, label_font as _);
-        SetTextColor(hdc, 0x007D8C96);
-        let (_, height) = overlay_size(config);
-        draw(hdc, 12, height - 17, &status);
+
+    // 2. Subtle vertical dividers between metrics in horizontal mode.
+    if config.text_opacity > 0 {
+        let div_a = ((56 * config.text_opacity as u32 + 127) / 255) as u8;
+        let div_sh_a = ((if config.opacity < 128 { 110 } else { 55 } * config.text_opacity as u32 + 127) / 255) as u8;
+        for &(dx, y0, y1) in &dividers {
+            if dx < 0 || dx >= width { continue; }
+            for y in y0.max(0)..y1.min(height) {
+                if dx + 1 < width {
+                    blend_over(&mut out_pixels[(y * width + dx + 1) as usize], 0, 0, 0, div_sh_a);
+                }
+                blend_over(&mut out_pixels[(y * width + dx) as usize], 255, 255, 255, div_a);
+            }
+        }
     }
-    SelectObject(hdc, old);
-    DeleteObject(title_font as _); DeleteObject(value_font as _); DeleteObject(horizontal_font as _); DeleteObject(label_font as _);
-    EndPaint(hwnd, &ps);
+
+    // 3. 2x supersampled grayscale text compositing with crisp drop shadow.
+    if config.text_opacity > 0 {
+        SetBkMode(scratch_dc, TRANSPARENT as i32);
+        SetTextColor(scratch_dc, 0x00FFFFFF);
+        let styles: [(RunStyle, HFONT, (u8, u8, u8)); 4] = [
+            (RunStyle::Label, lbl_font, (190, 200, 212)),
+            (RunStyle::Value, val_font, (255, 255, 255)),
+            (RunStyle::Title, ttl_font, (66, 172, 255)),
+            (RunStyle::Status, sts_font, (156, 168, 182)),
+        ];
+        let mut cov_buf = vec![0u8; (width * height) as usize];
+        let sh_strength: u32 = if config.opacity < 128 { 190 } else { 110 };
+        let soft_halo: u32 = if config.opacity < 128 { 68 } else { 0 };
+        let w2 = (width * 2) as usize;
+        let text_op = config.text_opacity as u32;
+
+        for (style, font, (r, g, b)) in styles {
+            if !runs.iter().any(|run| run.style == style) { continue; }
+            scratch_pixels.fill(0);
+            SelectObject(scratch_dc, font as _);
+            for run in runs.iter().filter(|run| run.style == style) {
+                draw(scratch_dc, run.x_2x, run.y_2x, &run.text);
+            }
+            GdiFlush();
+
+            for y in 0..height as usize {
+                let row0 = (y * 2) * w2;
+                let row1 = row0 + w2;
+                let dst_row = y * width as usize;
+                for x in 0..width as usize {
+                    let x2 = x * 2;
+                    let p00 = (scratch_pixels[row0 + x2] >> 8) & 0xFF;
+                    let p01 = (scratch_pixels[row0 + x2 + 1] >> 8) & 0xFF;
+                    let p10 = (scratch_pixels[row1 + x2] >> 8) & 0xFF;
+                    let p11 = (scratch_pixels[row1 + x2 + 1] >> 8) & 0xFF;
+                    cov_buf[dst_row + x] = ((p00 + p01 + p10 + p11 + 2) >> 2) as u8;
+                }
+            }
+
+            // Drop shadow pass (keeps text legible even with transparent background over bright scenes).
+            for y in 0..height {
+                let row = (y * width) as usize;
+                for x in 0..width {
+                    let c = cov_buf[row + x as usize] as u32;
+                    if c == 0 { continue; }
+                    if x + 1 < width && y + 1 < height {
+                        let sa = ((c * sh_strength * text_op) / (255 * 255)) as u8;
+                        blend_over(&mut out_pixels[((y + 1) * width + (x + 1)) as usize], 0, 0, 0, sa);
+                    }
+                    if soft_halo > 0 {
+                        let ha = ((c * soft_halo * text_op) / (255 * 255)) as u8;
+                        if y + 1 < height {
+                            blend_over(&mut out_pixels[((y + 1) * width + x) as usize], 0, 0, 0, ha);
+                        }
+                        if x + 1 < width {
+                            blend_over(&mut out_pixels[(y * width + (x + 1)) as usize], 0, 0, 0, ha);
+                        }
+                    }
+                }
+            }
+
+            // Foreground glyph pass.
+            for idx in 0..out_pixels.len() {
+                let c = cov_buf[idx] as u32;
+                if c == 0 { continue; }
+                let fg_a = ((c * text_op + 127) / 255) as u8;
+                blend_over(&mut out_pixels[idx], r, g, b, fg_a);
+            }
+        }
+    }
+
+    STATE.with(|s| s.borrow_mut().last_overlay_size = (width, height));
+    let screen_w = GetSystemMetrics(SM_CXSCREEN);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let x = if config.x < 0 { (screen_w - width - 24).max(0) } else { config.x.clamp(0, (screen_w - width).max(0)) };
+    let y = config.y.clamp(-2, (screen_h - height).max(-2));
+    let pt_dst = POINT { x, y };
+    let size = SIZE { cx: width, cy: height };
+    let pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    UpdateLayeredWindow(hwnd, screen_dc, &pt_dst, &size, out_dc, &pt_src, 0, &blend, ULW_ALPHA);
+
+    SelectObject(out_dc, old_out_bmp);
+    SelectObject(scratch_dc, old_scratch_bmp);
+    SelectObject(scratch_dc, old_font);
+    DeleteObject(out_bmp as _);
+    DeleteObject(scratch_bmp as _);
+    DeleteObject(val_font as _);
+    DeleteObject(lbl_font as _);
+    DeleteObject(ttl_font as _);
+    DeleteObject(sts_font as _);
+    DeleteDC(out_dc);
+    DeleteDC(scratch_dc);
+    ReleaseDC(null_mut(), screen_dc);
 }
 
 unsafe fn draw(hdc: HDC, x: i32, y: i32, value: &str) {
@@ -857,30 +1181,63 @@ unsafe extern "system" {
     fn SetCapture(hwnd: HWND) -> HWND;
     fn ReleaseCapture() -> i32;
 }
-#[link(name = "shell32")]
-unsafe extern "system" { fn ShellExecuteW(hwnd: HWND, operation: *const u16, file: *const u16, parameters: *const u16, directory: *const u16, show: i32) -> *mut c_void; }
 
-fn prompt_and_install_cpu_sensor() {
+fn handle_update_button() {
+    let (overlay_hwnd, updater) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.last_update_check = Some(Instant::now());
+        (s.overlay_hwnd, s.updater.clone())
+    });
+    match updater.status() {
+        updater::UpdateStatus::Available(info) => prompt_and_install_update(overlay_hwnd, &info),
+        updater::UpdateStatus::Checking | updater::UpdateStatus::Installing(_) => (),
+        _ => updater.check_async(overlay_hwnd as usize, WM_APP_UPDATE_READY, true, 0),
+    }
+}
+
+fn prompt_and_install_update(overlay_hwnd: HWND, info: &updater::UpdateInfo) {
     const MB_YESNO: u32 = 0x0004;
     const MB_ICONINFORMATION: u32 = 0x0040;
     const IDYES: i32 = 6;
-    let prompt = "To read CPU temperature on this PC, Arc Overlay needs the official PawnIO sensor driver. It is a signed Windows driver; Windows will ask for administrator approval. It installs once, and no other monitoring app needs to run. Some game anti-cheat systems may block sensor drivers. If you decline, the overlay still runs without CPU temperature. Install now?";
-    let answer = unsafe { MessageBoxW(null_mut(), wide(prompt).as_ptr(), wide("Arc Overlay CPU sensor").as_ptr(), MB_YESNO | MB_ICONINFORMATION) };
-    if answer != IDYES { return; }
-
-    let installer = std::env::temp_dir().join("ArcOverlay-PawnIO-setup.exe");
-    if std::fs::write(&installer, cpu_temp::PAWNIO_SETUP).is_err() {
-        STATE.with(|s| s.borrow_mut().cpu_sensor_message = "Could not prepare sensor driver".into());
+    let prompt = format!(
+        "Intel GPU Overlay v{} is available (you are running v{}). Download and install the update now? Your settings will be preserved and the overlay will restart automatically.",
+        info.version,
+        updater::CURRENT_VERSION
+    );
+    let answer = unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(&prompt).as_ptr(),
+            wide("Intel GPU Overlay update available").as_ptr(),
+            MB_YESNO | MB_ICONINFORMATION,
+        )
+    };
+    if answer != IDYES {
         return;
     }
-    use std::os::windows::ffi::OsStrExt;
-    let file: Vec<u16> = installer.as_os_str().encode_wide().chain(Some(0)).collect();
-    let verb = wide("runas");
-    let launched = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) } as usize;
-    if launched <= 32 {
-        STATE.with(|s| s.borrow_mut().cpu_sensor_message = "Could not start driver setup".into());
-    } else {
-        STATE.with(|s| s.borrow_mut().cpu_sensor_message = "Finish driver setup".into());
+    let (updater, settings_hwnd) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.updater.clone(), s.settings_hwnd)
+    });
+    updater.set_status(updater::UpdateStatus::Installing(info.version.clone()));
+    if !settings_hwnd.is_null() {
+        unsafe { InvalidateRect(settings_hwnd, null_mut(), 1); }
+    }
+    match updater::start_update_install(info) {
+        Ok(true) => {
+            if !overlay_hwnd.is_null() {
+                unsafe { DestroyWindow(overlay_hwnd); }
+            }
+        }
+        Ok(false) => {
+            updater.set_status(updater::UpdateStatus::Available(info.clone()));
+        }
+        Err(err) => {
+            updater.set_status(updater::UpdateStatus::Failed(err));
+        }
+    }
+    if !settings_hwnd.is_null() {
+        unsafe { InvalidateRect(settings_hwnd, null_mut(), 1); }
     }
 }
 
@@ -963,55 +1320,6 @@ fn import_font(owner: HWND) {
         return;
     }
     choose_font(owner);
-}
-
-fn prompt_and_install_presentmon() {
-    const MB_YESNO: u32 = 0x0004;
-    const MB_ICONINFORMATION: u32 = 0x0040;
-    const IDYES: i32 = 6;
-    let prompt = "FPS and Intel GPU readings need the Intel PresentMon service, which is not installed. Arc Overlay can download and launch Intel's official installer for you. It downloads about 170 MB, requires an internet connection, and Windows will ask for administrator approval. Intel's installer may also add its own capture app; Arc Overlay only needs the service, and you do not need to open that app. Install now?";
-    let answer = unsafe { MessageBoxW(null_mut(), wide(prompt).as_ptr(), wide("Intel PresentMon required").as_ptr(), MB_YESNO | MB_ICONINFORMATION) };
-    if answer != IDYES { return; }
-
-    let script = format!(r#"$ErrorActionPreference = 'Stop'
-$msi = Join-Path $env:TEMP 'ArcOverlay-PresentMon-2.6.1.msi'
-try {{
-    Write-Host 'Downloading Intel PresentMon (about 170 MB)...'
-    Invoke-WebRequest -UseBasicParsing -Uri '{PRESENTMON_MSI_URL}' -OutFile $msi
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
-    if ($actual -ne '{PRESENTMON_MSI_SHA256}') {{ throw 'The downloaded Intel installer failed its SHA-256 check.' }}
-    $signature = Get-AuthenticodeSignature -LiteralPath $msi
-    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*Intel Corporation*') {{ throw 'The downloaded installer does not have a valid Intel signature.' }}
-    $arguments = '/i "' + $msi + '" /passive /norestart'
-    $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $arguments -Wait -PassThru
-    exit $process.ExitCode
-}} catch {{
-    Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Arc Overlay setup', 'OK', 'Error') | Out-Null
-    exit 1
-}} finally {{
-    if (Test-Path -LiteralPath $msi) {{ Remove-Item -LiteralPath $msi -Force }}
-}}
-"#);
-    let script_path = std::env::temp_dir().join("ArcOverlay-InstallPresentMon.ps1");
-    if std::fs::write(&script_path, script).is_err() {
-        STATE.with(|s| s.borrow_mut().status = "Could not prepare Intel installer".into());
-        return;
-    }
-    let powershell = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    use std::os::windows::ffi::OsStrExt;
-    let file: Vec<u16> = powershell.as_os_str().encode_wide().chain(Some(0)).collect();
-    let script_arg = format!("-NoProfile -WindowStyle Normal -ExecutionPolicy Bypass -File \"{}\"", script_path.display());
-    let args = wide(&script_arg);
-    let verb = wide("runas");
-    let launched = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), args.as_ptr(), std::ptr::null(), 1) } as usize;
-    if launched <= 32 {
-        STATE.with(|s| s.borrow_mut().status = "Could not start Intel installer".into());
-    } else {
-        STATE.with(|s| s.borrow_mut().status = "Installing Intel PresentMon".into());
-    }
 }
 
 #[repr(C)]
