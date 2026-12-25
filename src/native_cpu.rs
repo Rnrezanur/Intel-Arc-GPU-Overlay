@@ -78,10 +78,10 @@ impl EmiMeter {
                 continue;
             };
             if version == 2 && !channels.is_empty() {
-                // Prefer the CPU package power channel (e.g., RAPL_Package0_PKG).
+                // Prefer the CPU package power channel (e.g., RAPL_Package0_PKG, not per-core channels).
                 if let Some(pkg_idx) = channels.iter().position(|name| {
                     let up = name.to_ascii_uppercase();
-                    up.contains("PKG") || up.contains("PACKAGE")
+                    up.ends_with("_PKG") || (up.contains("PKG") && !up.contains("CORE"))
                 }) {
                     if let Some(prev) = fallback.take() {
                         drop(prev);
